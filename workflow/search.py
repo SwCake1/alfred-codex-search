@@ -1,0 +1,380 @@
+import json
+import os
+import re
+import sqlite3
+import sys
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
+from datetime import datetime
+from operator import itemgetter
+from pathlib import Path
+
+import cloud
+
+
+BUNDLE = "local.vsamokhin.codex-chat-search"
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+DEFAULT_CACHE = Path.home() / "Library/Caches/com.runningwithcrayons.Alfred/Workflow Data" / BUNDLE
+CACHE = Path(os.environ.get("alfred_workflow_cache", DEFAULT_CACHE))
+CHAT_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
+CHAT_LIMIT = 20
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    search_title TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    archived INTEGER NOT NULL,
+    revision TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    body TEXT NOT NULL,
+    search_body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id);
+"""
+
+
+@dataclass
+class Chat:
+    title: str = ""
+    updated_ms: int = 0
+    archived: bool = False
+    log: Path = None
+
+
+def clean(text):
+    return " ".join(text.split())
+
+
+def normalize(text):
+    return clean(text).casefold().replace("ё", "е")
+
+
+def read_only(path):
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=4)
+
+
+def state_db_path():
+    databases = []
+    for path in CODEX_HOME.glob("state_*.sqlite"):
+        match = re.fullmatch(r"state_(\d+)\.sqlite", path.name)
+        if match:
+            databases.append((int(match[1]), path))
+    return max(databases)[1] if databases else None
+
+
+def json_lines(path):
+    with path.open("rb") as stream:
+        for line in stream:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield record
+
+
+def load_catalog():
+    chats = {}
+    hidden = set()
+    state_path = state_db_path()
+    if state_path is not None:
+        with closing(read_only(state_path)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+            if "id" in columns:
+                fields = ["id", "name", "title", "updated_at_ms", "updated_at", "archived", "thread_source"]
+                select = ", ".join(field if field in columns else "NULL" for field in fields)
+                for chat_id, name, title, ms, seconds, archived, source in db.execute("SELECT " + select + " FROM threads"):
+                    if not CHAT_ID.fullmatch(chat_id):
+                        continue
+                    if source in ("guardian_review", "subagent"):
+                        hidden.add(chat_id)
+                        continue
+                    chats[chat_id] = Chat(name or title or "", ms or (seconds or 0) * 1000, bool(archived))
+
+    index = CODEX_HOME / "session_index.jsonl"
+    names = {}
+    if index.is_file():
+        names = {row.get("id"): row.get("thread_name") for row in json_lines(index)}
+
+    for folder, archived in (("sessions", False), ("archived_sessions", True)):
+        for path in (CODEX_HOME / folder).rglob("rollout-*.jsonl"):
+            chat_id = path.stem[-36:]
+            if chat_id in hidden or not CHAT_ID.fullmatch(chat_id):
+                continue
+            try:
+                modified_ms = path.stat().st_mtime_ns // 1_000_000
+            except FileNotFoundError:
+                continue
+            chat = chats.setdefault(chat_id, Chat(updated_ms=modified_ms, archived=archived))
+            chat.log = path
+            if not chat.title:
+                chat.title = names.get(chat_id) or ""
+
+    for chat_id, chat in chats.items():
+        chat.title = clean(chat.title or names.get(chat_id) or "")
+    return chats
+
+
+def text_parts(parts):
+    return "\n".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text")
+        and isinstance(part.get("text"), str)
+    )
+
+
+def is_message(text):
+    return isinstance(text, str) and bool(text.strip()) and not text.lstrip().startswith("<environment_context>")
+
+
+def projected_messages(db, chat_id):
+    rows = db.execute(
+        """SELECT item_json FROM thread_items
+           WHERE thread_id = ? AND item_type IN ('userMessage', 'agentMessage')
+           ORDER BY rollout_ordinal""",
+        (chat_id,),
+    )
+    for (raw,) in rows:
+        item = json.loads(raw)
+        text = text_parts(item.get("content", [])) if item["type"] == "userMessage" else item.get("text", "")
+        if is_message(text):
+            yield text
+
+
+def log_messages(path):
+    if path is None:
+        return []
+    messages = []
+    event_messages = []
+    try:
+        for entry in json_lines(path):
+            item = entry.get("payload") or {}
+            if entry.get("type") == "response_item" and item.get("type") == "message":
+                if item.get("role") in ("user", "assistant"):
+                    text = text_parts(item.get("content", []))
+                    if is_message(text):
+                        messages.append(text)
+            elif entry.get("type") == "event_msg" and item.get("type") in ("user_message", "agent_message"):
+                text = item.get("message", "")
+                if is_message(text):
+                    event_messages.append(text)
+    except FileNotFoundError:
+        return []
+    return messages or event_messages
+
+
+def file_revision(path):
+    if path is None:
+        return ""
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return ""
+    return f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def refresh(cache):
+    with cache, ExitStack() as stack:
+        cache.execute("BEGIN IMMEDIATE")
+        history = None
+        projected = {}
+        history_inode = 0
+        history_path = CODEX_HOME / "thread_history_1.sqlite"
+        if history_path.is_file():
+            history_inode = history_path.stat().st_ino
+            history = stack.enter_context(closing(read_only(history_path)))
+            history.execute("BEGIN")
+            projected = {
+                chat_id: ordinal
+                for chat_id, ordinal in history.execute(
+                    "SELECT thread_id, next_rollout_ordinal FROM thread_history_projection_state"
+                )
+            }
+
+        catalog = load_catalog()
+        previous = {
+            row[0]: row[1:]
+            for row in cache.execute("SELECT id, title, updated_ms, archived, revision FROM chats")
+        }
+        cache.executemany("DELETE FROM chats WHERE id = ?", [(key,) for key in previous.keys() - catalog.keys()])
+        for chat_id, chat in catalog.items():
+            ordinal = projected.get(chat_id)
+            revision = file_revision(chat.log)
+            if ordinal is not None:
+                revision = f"{history_inode}:{ordinal}:{chat.updated_ms}:{revision}"
+            old = previous.get(chat_id)
+            values = (chat.title or "Чат Codex", chat.updated_ms, int(chat.archived), revision)
+            if old != values:
+                cache.execute(
+                    """INSERT INTO chats(id, title, search_title, updated_ms, archived, revision)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET title = excluded.title, search_title = excluded.search_title,
+                           updated_ms = excluded.updated_ms, archived = excluded.archived, revision = excluded.revision""",
+                    (chat_id, values[0], normalize(chat.title), *values[1:]),
+                )
+            if old is not None and old[-1] == revision:
+                continue
+            messages = list(projected_messages(history, chat_id)) if ordinal is not None else []
+            if not messages:
+                messages = log_messages(chat.log)
+            cache.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+            cache.executemany(
+                "INSERT INTO messages(chat_id, body, search_body) VALUES (?, ?, ?)",
+                ((chat_id, body, normalize(body)) for body in messages),
+            )
+
+
+def find_chats(cache, query):
+    if not query:
+        return cache.execute(
+            """SELECT id, title, updated_ms, archived, NULL, 0
+               FROM chats ORDER BY updated_ms DESC LIMIT ?""",
+            (CHAT_LIMIT,),
+        ).fetchall()
+
+    terms = list(dict.fromkeys(query.split()))
+    for_title = " AND ".join("instr(search_title, ?)" for _ in terms)
+    for_body = " AND ".join("instr(search_body, ?)" for _ in terms)
+    return cache.execute(
+        f"""WITH matches AS (
+                SELECT id AS chat_id, NULL AS message_id,
+                       CASE WHEN search_title = ? THEN 0 WHEN instr(search_title, ?) THEN 1 ELSE 2 END AS rank
+                FROM chats WHERE {for_title}
+                UNION ALL
+                SELECT chat_id, id AS message_id, CASE WHEN instr(search_body, ?) THEN 3 ELSE 4 END
+                FROM messages WHERE {for_body}
+            ), ranked AS (
+                SELECT chat_id, message_id, rank,
+                       row_number() OVER(PARTITION BY chat_id ORDER BY rank, message_id DESC) AS choice
+                FROM matches
+            )
+            SELECT c.id, c.title, c.updated_ms, c.archived, m.body, r.rank
+            FROM ranked r
+            JOIN chats c ON c.id = r.chat_id
+            LEFT JOIN messages m ON m.id = r.message_id
+            WHERE r.choice = 1
+            ORDER BY r.rank, c.updated_ms DESC
+            LIMIT ?""",
+        (query, query, *terms, query, *terms, CHAT_LIMIT),
+    ).fetchall()
+
+
+def cloud_rank(title, body, query):
+    title = normalize(title)
+    if title == query:
+        return 0
+    if query in title:
+        return 1
+    terms = query.split()
+    if all(term in title for term in terms):
+        return 2
+    body = normalize(body)
+    if query in body:
+        return 3
+    if all(term in body for term in terms):
+        return 4
+    return 5
+
+
+def excerpt(body, query):
+    body = clean(body)
+    folded = normalize(body)
+    offset = folded.find(query)
+    if offset < 0:
+        offset = min((folded.index(term) for term in query.split() if term in folded), default=0)
+    start = max(0, offset - 22)
+    end = min(len(body), start + 135)
+    return ("…" if start else "") + body[start:end] + ("…" if end < len(body) else "")
+
+
+def ranked_item(chat_id, title, updated_ms, archived, body, rank, query, source):
+    date = datetime.fromtimestamp(updated_ms / 1000).strftime("%d.%m.%Y") if updated_ms else ""
+    details = " · ".join(part for part in (date, "Архив" if archived else "") if part)
+    if not query:
+        summary = "Открыть в Codex"
+    elif rank < 3:
+        summary = "Совпадение в названии"
+    else:
+        summary = excerpt(body, query) if body else "Совпадение по данным ChatGPT"
+    local = source == "Codex"
+    url = f"codex://threads/{chat_id}" if local else f"{cloud.ORIGIN}/c/{chat_id}"
+    label = "Codex на Mac" if local else "ChatGPT в облаке"
+    result = {
+        "uid": url,
+        "title": title or f"Чат {source}",
+        "subtitle": " · ".join(part for part in (label, details, summary) if part),
+        "arg": url,
+        "icon": {"path": "local.png" if local else "cloud.png"},
+    }
+    return (rank, -updated_ms), result
+
+
+def local_search(query, index_only):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(CACHE / "chat-search-v1.sqlite", timeout=5)) as cache:
+        cache.execute("PRAGMA foreign_keys = ON")
+        cache.executescript(SCHEMA)
+        refresh(cache)
+        if index_only:
+            chats = cache.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
+            with_text, messages = cache.execute("SELECT COUNT(DISTINCT chat_id), COUNT(*) FROM messages").fetchone()
+            return {"chats": chats, "with_text": with_text, "messages": messages}
+        return [ranked_item(*row, query, "Codex") for row in find_chats(cache, query)]
+
+
+def notice(title, subtitle):
+    return {"title": title, "subtitle": subtitle, "valid": False}
+
+
+def results(query, staged):
+    normalized = normalize(query)
+    problems = []
+    try:
+        matches = local_search(normalized, False)
+    except (sqlite3.Error, OSError, ValueError):
+        matches = []
+        problems.append(notice("История Codex недоступна", "Повторите поиск через несколько секунд"))
+
+    if query and staged and os.environ.get("cx_pending_query") != query:
+        pending = notice("Ищу в облачных чатах…", "Список обновится автоматически")
+        pending["icon"] = {"path": "cloud.png"}
+        return {"items": [pending] + [item for _, item in matches] + problems, "rerun": 0.35, "skipknowledge": True,
+                "variables": {"cx_pending_query": query}}
+
+    if query:
+        try:
+            for chat_id, title, updated_ms, archived, snippet in cloud.search(query):
+                rank = cloud_rank(title, snippet, normalized)
+                matches.append(ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized, "ChatGPT"))
+        except cloud.CloudUnavailable as error:
+            problems.append(notice("Облачный поиск недоступен", str(error)))
+        except (OSError, ValueError, KeyError):
+            problems.append(notice("Облачный поиск недоступен", "Не удалось прочитать ответ сервера или Codex CLI."))
+    matches.sort(key=itemgetter(0))
+    unique = {}
+    for _, item in matches:
+        unique.setdefault(item["uid"], item)
+    items = list(unique.values())
+    items.extend(problems)
+    return {"items": items or [notice("Чаты не найдены", "Попробуйте другое слово или фразу")],
+            "skipknowledge": True, "variables": {"cx_pending_query": ""}}
+
+
+def main():
+    os.umask(0o077)
+    if sys.argv[1:] == ["--index"]:
+        data = local_search("", True)
+    else:
+        query = clean(sys.argv[2][:400]) if len(sys.argv) > 2 else ""
+        data = results(query, sys.argv[1:2] == ["--alfred"])
+    print(json.dumps(data, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,204 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>bundleid</key>
+	<string>local.vsamokhin.codex-chat-search</string>
+	<key>category</key>
+	<string>Tools</string>
+	<key>connections</key>
+	<dict>
+		<key>9E806A1E-8E8B-48BE-AA50-0EF2A02CE602</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+				<key>vitoclose</key>
+				<false/>
+			</dict>
+		</array>
+		<key>20B36B69-0646-4F92-A807-6C42DB036F78</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+				<key>vitoclose</key>
+				<false/>
+			</dict>
+		</array>
+	</dict>
+	<key>createdby</key>
+	<string>Codex</string>
+	<key>description</key>
+	<string>Ищет локальные чаты Codex и облачные чаты ChatGPT по одному запросу.</string>
+	<key>disabled</key>
+	<false/>
+	<key>name</key>
+	<string>Codex Chat Search</string>
+	<key>objects</key>
+	<array>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>alfredfiltersresults</key>
+				<false/>
+				<key>alfredfiltersresultsmatchmode</key>
+				<integer>0</integer>
+				<key>argumenttreatemptyqueryasnil</key>
+				<false/>
+				<key>argumenttrimmode</key>
+				<integer>0</integer>
+				<key>argumenttype</key>
+				<integer>1</integer>
+				<key>escaping</key>
+				<integer>127</integer>
+				<key>keyword</key>
+				<string>c</string>
+				<key>queuedelaycustom</key>
+				<integer>1</integer>
+				<key>queuedelayimmediatelyinitially</key>
+				<false/>
+				<key>queuedelaymode</key>
+				<integer>0</integer>
+				<key>queuemode</key>
+				<integer>1</integer>
+				<key>runningsubtext</key>
+				<string>Поиск чатов…</string>
+				<key>script</key>
+				<string>exec /usr/bin/python3 -B ./search.py --alfred "$1"</string>
+				<key>scriptargtype</key>
+				<integer>1</integer>
+				<key>scriptfile</key>
+				<string></string>
+				<key>subtext</key>
+				<string>Введите название, слово или фразу</string>
+				<key>title</key>
+				<string>Поиск чатов Codex и ChatGPT</string>
+				<key>type</key>
+				<integer>0</integer>
+				<key>withspace</key>
+				<true/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.scriptfilter</string>
+			<key>uid</key>
+			<string>9E806A1E-8E8B-48BE-AA50-0EF2A02CE602</string>
+			<key>version</key>
+			<integer>3</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>alfredfiltersresults</key>
+				<false/>
+				<key>alfredfiltersresultsmatchmode</key>
+				<integer>0</integer>
+				<key>argumenttreatemptyqueryasnil</key>
+				<false/>
+				<key>argumenttrimmode</key>
+				<integer>0</integer>
+				<key>argumenttype</key>
+				<integer>1</integer>
+				<key>escaping</key>
+				<integer>127</integer>
+				<key>keyword</key>
+				<string>с</string>
+				<key>queuedelaycustom</key>
+				<integer>1</integer>
+				<key>queuedelayimmediatelyinitially</key>
+				<false/>
+				<key>queuedelaymode</key>
+				<integer>0</integer>
+				<key>queuemode</key>
+				<integer>1</integer>
+				<key>runningsubtext</key>
+				<string>Поиск чатов…</string>
+				<key>script</key>
+				<string>exec /usr/bin/python3 -B ./search.py --alfred "$1"</string>
+				<key>scriptargtype</key>
+				<integer>1</integer>
+				<key>scriptfile</key>
+				<string></string>
+				<key>subtext</key>
+				<string>Введите название, слово или фразу</string>
+				<key>title</key>
+				<string>Поиск чатов Codex и ChatGPT</string>
+				<key>type</key>
+				<integer>0</integer>
+				<key>withspace</key>
+				<true/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.scriptfilter</string>
+			<key>uid</key>
+			<string>20B36B69-0646-4F92-A807-6C42DB036F78</string>
+			<key>version</key>
+			<integer>3</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>concurrently</key>
+				<false/>
+				<key>escaping</key>
+				<integer>127</integer>
+				<key>script</key>
+				<string>case "$1" in
+  codex://threads/*|https://chatgpt.com/c/*) exec /usr/bin/open -b com.openai.codex "$1" ;;
+  *) exit 1 ;;
+esac</string>
+				<key>scriptargtype</key>
+				<integer>1</integer>
+				<key>scriptfile</key>
+				<string></string>
+				<key>type</key>
+				<integer>0</integer>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.action.script</string>
+			<key>uid</key>
+			<string>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</string>
+			<key>version</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>readme</key>
+	<string>Введите латинскую c или русскую с, пробел и запрос. Сначала появятся локальные чаты. Когда ответит ChatGPT, совпадения в названиях и сообщениях будут отсортированы по точности, внутри каждого уровня — по дате обновления. Облачные результаты, для которых совпадение не видно в названии или фрагменте, идут последними. Enter открывает выбранный чат в приложении ChatGPT. Без запроса показаны недавние локальные чаты. Для облачного поиска нужен вход через codex login.</string>
+	<key>uidata</key>
+	<dict>
+		<key>9E806A1E-8E8B-48BE-AA50-0EF2A02CE602</key>
+		<dict>
+			<key>xpos</key>
+			<integer>60</integer>
+			<key>ypos</key>
+			<integer>80</integer>
+		</dict>
+		<key>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</key>
+		<dict>
+			<key>xpos</key>
+			<integer>300</integer>
+			<key>ypos</key>
+			<integer>80</integer>
+		</dict>
+		<key>20B36B69-0646-4F92-A807-6C42DB036F78</key>
+		<dict>
+			<key>xpos</key>
+			<integer>60</integer>
+			<key>ypos</key>
+			<integer>200</integer>
+		</dict>
+	</dict>
+	<key>version</key>
+	<string>1.2.2</string>
+	<key>webaddress</key>
+	<string></string>
+</dict>
+</plist>

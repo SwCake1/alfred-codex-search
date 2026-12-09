@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import ExitStack, closing
@@ -348,6 +349,23 @@ def notice(title, subtitle):
     return {"title": title, "subtitle": subtitle, "valid": False}
 
 
+def local_history_notice():
+    title = "Локальные чаты Codex недоступны"
+    retry = "Повторите поиск чуть позже."
+    try:
+        status = subprocess.run(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-e",
+             'ObjC.import("AppKit"); '
+             '$.NSRunningApplication.runningApplicationsWithBundleIdentifier("com.openai.codex").count'],
+            capture_output=True, text=True, timeout=1,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return notice(title, retry)
+    if status.returncode == 0 and status.stdout.strip() == "0":
+        return notice(title, "Откройте ChatGPT на Mac и повторите поиск.")
+    return notice(title, retry)
+
+
 def results(query, staged):
     started = time.time_ns()
     normalized = normalize(query)
@@ -356,7 +374,7 @@ def results(query, staged):
         matches = local_search(normalized, False)
     except (sqlite3.Error, OSError, ValueError):
         matches = []
-        problems.append(notice("История Codex недоступна", "Повторите поиск через несколько секунд"))
+        problems.append(local_history_notice())
 
     if query and staged and os.environ.get("cx_pending_query") != query:
         pending = notice("Ищу в облачных чатах…", "Список обновится автоматически")

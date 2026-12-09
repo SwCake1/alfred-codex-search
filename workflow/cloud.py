@@ -80,14 +80,14 @@ def chatgpt_session():
             process.wait()
 
 
-def search(query):
+def request_json(path):
     token, account_id = chatgpt_session()
-    url = ORIGIN + "/backend-api/conversations/search?" + urlencode({"query": query})
+    url = ORIGIN + "/backend-api/" + path
     req = Request(url, headers={"Accept": "application/json", "Authorization": "Bearer " + token,
                                 "ChatGPT-Account-ID": account_id, "User-Agent": "Alfred-Chat-Search/1.1"})
     try:
         with build_opener(NoRedirect()).open(req, timeout=6) as response:
-            data = json.load(response)
+            return json.load(response)
     except HTTPError as error:
         with closing(error):
             hints = {401: "Codex запросил повторный вход в ChatGPT.", 403: "Сервер отказал в доступе.",
@@ -95,6 +95,10 @@ def search(query):
             raise CloudUnavailable(hints.get(error.code, f"Сервер вернул HTTP {error.code}.")) from None
     except (URLError, TimeoutError, OSError):
         raise CloudUnavailable("Проверьте подключение и повторите запрос.") from None
+
+
+def search(query):
+    data = request_json("conversations/search?" + urlencode({"query": query}))
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         raise CloudUnavailable("Формат ответа API поиска изменился.")
 
@@ -114,5 +118,6 @@ def search(query):
         updated_ms = 0
         if isinstance(updated, (int, float)) and math.isfinite(updated) and 0 < updated < 253402300799:
             updated_ms = int(updated * 1000)
-        items.append((chat_id, row.get("title") or "", updated_ms, bool(row.get("is_archived")), unescape(snippet)))
+        anchor = (payload.get("message_id") or "") if isinstance(payload, dict) else ""
+        items.append((chat_id, row.get("title") or "", updated_ms, bool(row.get("is_archived")), unescape(snippet), anchor))
     return items

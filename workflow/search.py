@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,6 +11,7 @@ from operator import itemgetter
 from pathlib import Path
 
 import cloud
+import previews
 
 
 BUNDLE = "local.vsamokhin.codex-chat-search"
@@ -144,7 +146,7 @@ def projected_messages(db, chat_id):
         item = json.loads(raw)
         text = text_parts(item.get("content", [])) if item["type"] == "userMessage" else item.get("text", "")
         if is_message(text):
-            yield text
+            yield ("user" if item["type"] == "userMessage" else "assistant"), text
 
 
 def log_messages(path):
@@ -156,14 +158,14 @@ def log_messages(path):
         for entry in json_lines(path):
             item = entry.get("payload") or {}
             if entry.get("type") == "response_item" and item.get("type") == "message":
-                if item.get("role") in ("user", "assistant"):
+                if item.get("role") in ("user", "assistant") and item.get("channel") not in ("analysis", "summary"):
                     text = text_parts(item.get("content", []))
                     if is_message(text):
-                        messages.append(text)
+                        messages.append((item["role"], text))
             elif entry.get("type") == "event_msg" and item.get("type") in ("user_message", "agent_message"):
                 text = item.get("message", "")
                 if is_message(text):
-                    event_messages.append(text)
+                    event_messages.append(("user" if item["type"] == "user_message" else "assistant", text))
     except FileNotFoundError:
         return []
     return messages or event_messages
@@ -182,6 +184,10 @@ def file_revision(path):
 def refresh(cache):
     with cache, ExitStack() as stack:
         cache.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in cache.execute("PRAGMA table_info(messages)")}
+        if "role" not in columns:
+            cache.execute("ALTER TABLE messages ADD COLUMN role TEXT")
+            cache.execute("UPDATE chats SET revision = 'reindex-with-roles'")
         history = None
         projected = {}
         history_inode = 0
@@ -225,15 +231,15 @@ def refresh(cache):
                 messages = log_messages(chat.log)
             cache.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
             cache.executemany(
-                "INSERT INTO messages(chat_id, body, search_body) VALUES (?, ?, ?)",
-                ((chat_id, body, normalize(body)) for body in messages),
+                "INSERT INTO messages(chat_id, body, search_body, role) VALUES (?, ?, ?, ?)",
+                ((chat_id, body, normalize(body), role) for role, body in messages),
             )
 
 
 def find_chats(cache, query):
     if not query:
         return cache.execute(
-            """SELECT id, title, updated_ms, archived, NULL, 0
+            """SELECT id, title, updated_ms, archived, NULL, 0, NULL
                FROM chats ORDER BY updated_ms DESC LIMIT ?""",
             (CHAT_LIMIT,),
         ).fetchall()
@@ -251,10 +257,13 @@ def find_chats(cache, query):
                 FROM messages WHERE {for_body}
             ), ranked AS (
                 SELECT chat_id, message_id, rank,
+                       first_value(message_id) OVER (
+                           PARTITION BY chat_id ORDER BY message_id IS NULL, rank, message_id DESC
+                       ) AS preview_id,
                        row_number() OVER(PARTITION BY chat_id ORDER BY rank, message_id DESC) AS choice
                 FROM matches
             )
-            SELECT c.id, c.title, c.updated_ms, c.archived, m.body, r.rank
+            SELECT c.id, c.title, c.updated_ms, c.archived, m.body, r.rank, r.preview_id
             FROM ranked r
             JOIN chats c ON c.id = r.chat_id
             LEFT JOIN messages m ON m.id = r.message_id
@@ -325,7 +334,14 @@ def local_search(query, index_only):
             chats = cache.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
             with_text, messages = cache.execute("SELECT COUNT(DISTINCT chat_id), COUNT(*) FROM messages").fetchone()
             return {"chats": chats, "with_text": with_text, "messages": messages}
-        return [ranked_item(*row, query, "Codex") for row in find_chats(cache, query)]
+        matches = []
+        for chat_id, title, updated, archived, body, rank, anchor in find_chats(cache, query):
+            key, item = ranked_item(chat_id, title, updated, archived, body, rank, query, "Codex")
+            entries = previews.local_context(cache, chat_id, anchor, radius=1)
+            item["_preview"] = previews.dialogue(entries, compact=True)
+            item["variables"] = {"preview_anchor": str(anchor or "")}
+            matches.append((key, item))
+        return matches
 
 
 def notice(title, subtitle):
@@ -333,6 +349,7 @@ def notice(title, subtitle):
 
 
 def results(query, staged):
+    started = time.time_ns()
     normalized = normalize(query)
     problems = []
     try:
@@ -344,14 +361,21 @@ def results(query, staged):
     if query and staged and os.environ.get("cx_pending_query") != query:
         pending = notice("Ищу в облачных чатах…", "Список обновится автоматически")
         pending["icon"] = {"path": "cloud.png"}
+        previews.publish([item for _, item in matches], query, started)
         return {"items": [pending] + [item for _, item in matches] + problems, "rerun": 0.35, "skipknowledge": True,
                 "variables": {"cx_pending_query": query}}
 
     if query:
         try:
-            for chat_id, title, updated_ms, archived, snippet in cloud.search(query):
+            for chat_id, title, updated_ms, archived, snippet, anchor in cloud.search(query):
                 rank = cloud_rank(title, snippet, normalized)
-                matches.append(ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized, "ChatGPT"))
+                key, item = ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized, "ChatGPT")
+                item["_preview"] = ("**Фрагмент из облачного поиска**\n\n" + previews.message_markdown(snippet)
+                                    if snippet else "Совпадение в названии чата")
+                body_match = rank >= 3 or cloud_rank("", snippet, normalized) < 5
+                item["variables"] = {"preview_anchor": anchor if body_match else "",
+                                     "preview_body_match": "1" if body_match else ""}
+                matches.append((key, item))
         except cloud.CloudUnavailable as error:
             problems.append(notice("Облачный поиск недоступен", str(error)))
         except (OSError, ValueError, KeyError):
@@ -361,6 +385,7 @@ def results(query, staged):
     for _, item in matches:
         unique.setdefault(item["uid"], item)
     items = list(unique.values())
+    previews.publish(items, query, started)
     items.extend(problems)
     return {"items": items or [notice("Чаты не найдены", "Попробуйте другое слово или фразу")],
             "skipknowledge": True, "variables": {"cx_pending_query": ""}}

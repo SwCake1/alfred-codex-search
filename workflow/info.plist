@@ -20,6 +20,16 @@
 				<key>vitoclose</key>
 				<false/>
 			</dict>
+			<dict>
+				<key>destinationuid</key>
+				<string>7319B849-4102-4DC6-AD49-833DFB369ED0</string>
+				<key>modifiers</key>
+				<integer>1048576</integer>
+				<key>modifiersubtext</key>
+				<string>Читать диалог в Alfred</string>
+				<key>vitoclose</key>
+				<false/>
+			</dict>
 		</array>
 		<key>20B36B69-0646-4F92-A807-6C42DB036F78</key>
 		<array>
@@ -30,6 +40,16 @@
 				<integer>0</integer>
 				<key>modifiersubtext</key>
 				<string></string>
+				<key>vitoclose</key>
+				<false/>
+			</dict>
+			<dict>
+				<key>destinationuid</key>
+				<string>7319B849-4102-4DC6-AD49-833DFB369ED0</string>
+				<key>modifiers</key>
+				<integer>1048576</integer>
+				<key>modifiersubtext</key>
+				<string>Читать диалог в Alfred</string>
 				<key>vitoclose</key>
 				<false/>
 			</dict>
@@ -169,9 +189,40 @@ esac</string>
 			<key>version</key>
 			<integer>1</integer>
 		</dict>
+		<dict>
+			<key>type</key>
+			<string>alfred.workflow.userinterface.text</string>
+			<key>version</key>
+			<integer>1</integer>
+			<key>uid</key>
+			<string>7319B849-4102-4DC6-AD49-833DFB369ED0</string>
+			<key>config</key>
+			<dict>
+				<key>behaviour</key>
+				<integer>2</integer>
+				<key>fontmode</key>
+				<integer>0</integer>
+				<key>fontsizing</key>
+				<integer>0</integer>
+				<key>footertext</key>
+				<string>Esc — вернуться к результатам</string>
+				<key>inputfile</key>
+				<string>preview_view.py</string>
+				<key>inputtype</key>
+				<integer>1</integer>
+				<key>loadingtext</key>
+				<string>Загружаю диалог…</string>
+				<key>outputmode</key>
+				<integer>0</integer>
+				<key>scriptinput</key>
+				<integer>0</integer>
+				<key>stackview</key>
+				<true/>
+			</dict>
+		</dict>
 	</array>
 	<key>readme</key>
-	<string>Введите латинскую c или русскую с, пробел и запрос. Сначала появятся локальные чаты. Когда ответит ChatGPT, совпадения в названиях и сообщениях будут отсортированы по точности, внутри каждого уровня — по дате обновления. Облачные результаты, для которых совпадение не видно в названии или фрагменте, идут последними. Enter открывает выбранный чат в приложении ChatGPT. Без запроса показаны недавние локальные чаты. Для облачного поиска нужен вход через codex login.</string>
+	<string>Введите латинскую c или русскую с, пробел и запрос. Сначала появятся локальные чаты. Когда ответит ChatGPT, совпадения в названиях и сообщениях будут отсортированы по точности, внутри каждого уровня — по дате обновления. Облачные результаты, для которых совпадение не видно в названии или фрагменте, идут последними. Enter открывает выбранный чат в приложении ChatGPT. Без запроса показаны недавние локальные чаты. Для облачного поиска нужен вход через codex login. Shift открывает Quick Look. Стрелки переключают результаты. ⌘Enter открывает диалог в Alfred. Оба режима показывают Markdown. Esc возвращает к списку.</string>
 	<key>uidata</key>
 	<dict>
 		<key>9E806A1E-8E8B-48BE-AA50-0EF2A02CE602</key>
@@ -195,9 +246,16 @@ esac</string>
 			<key>ypos</key>
 			<integer>200</integer>
 		</dict>
+		<key>7319B849-4102-4DC6-AD49-833DFB369ED0</key>
+		<dict>
+			<key>xpos</key>
+			<integer>300</integer>
+			<key>ypos</key>
+			<integer>200</integer>
+		</dict>
 	</dict>
 	<key>version</key>
-	<string>1.2.2</string>
+	<string>1.4.0</string>
 	<key>webaddress</key>
 	<string></string>
 </dict>

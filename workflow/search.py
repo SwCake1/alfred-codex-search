@@ -5,7 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from operator import itemgetter
@@ -19,6 +19,7 @@ BUNDLE = "local.vsamokhin.codex-chat-search"
 CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
 DEFAULT_CACHE = Path.home() / "Library/Caches/com.runningwithcrayons.Alfred/Workflow Data" / BUNDLE
 CACHE = Path(os.environ.get("alfred_workflow_cache", DEFAULT_CACHE))
+CACHE_FILENAME = "chat-search-v1.sqlite"
 CHAT_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 CHAT_LIMIT = 20
 PROJECT_FILTER = re.compile(r'(?<!\S)project:(?:"([^"]*)(?:"|$)|([^"\s]*))(?=\s|$)', re.I)
@@ -76,6 +77,32 @@ def read_only(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=4)
 
 
+def database_stamp(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@contextmanager
+def read_codex_database(path):
+    path = path.resolve()
+    journals = [Path(f"{path}{suffix}") for suffix in ("-wal", "-journal")]
+    stamp = None
+    with ExitStack() as stack:
+        try:
+            db = stack.enter_context(closing(read_only(path)))
+            db.execute("PRAGMA schema_version").fetchone()
+        except sqlite3.OperationalError:
+            stack.close()
+            stamp = database_stamp(path)
+            if any(journal.exists() for journal in journals):
+                raise
+            # SQLite can reject ordinary read-only access after Codex checkpoints and closes its WAL.
+            db = stack.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)))
+        yield db
+        if stamp is not None and (any(journal.exists() for journal in journals) or database_stamp(path) != stamp):
+            raise sqlite3.OperationalError("Codex modified its database during an immutable read")
+
+
 def state_db_path():
     databases = []
     for path in CODEX_HOME.glob("state_*.sqlite"):
@@ -109,11 +136,13 @@ def log_project(path):
 
 
 def load_catalog():
+    if not CODEX_HOME.is_dir():
+        raise FileNotFoundError(CODEX_HOME)
     chats = {}
     hidden = set()
     state_path = state_db_path()
     if state_path is not None:
-        with closing(read_only(state_path)) as db:
+        with read_codex_database(state_path) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
             if "id" in columns:
                 fields = ["id", "name", "title", "updated_at_ms", "updated_at", "archived", "thread_source", "cwd"]
@@ -211,8 +240,8 @@ def file_revision(path):
     return f"{stat.st_ino}:{stat.st_size}:{stat.st_mtime_ns}"
 
 
-def refresh(cache):
-    with cache, ExitStack() as stack:
+def migrate_cache(cache):
+    with cache:
         cache.execute("BEGIN IMMEDIATE")
         columns = {row[1] for row in cache.execute("PRAGMA table_info(chats)")}
         if "project" not in columns:
@@ -221,13 +250,18 @@ def refresh(cache):
         if "role" not in columns:
             cache.execute("ALTER TABLE messages ADD COLUMN role TEXT")
             cache.execute("UPDATE chats SET revision = 'reindex-with-roles'")
+
+
+def refresh(cache):
+    with cache, ExitStack() as stack:
+        cache.execute("BEGIN IMMEDIATE")
         history = None
         projected = {}
         history_inode = 0
         history_path = CODEX_HOME / "thread_history_1.sqlite"
         if history_path.is_file():
             history_inode = history_path.stat().st_ino
-            history = stack.enter_context(closing(read_only(history_path)))
+            history = stack.enter_context(read_codex_database(history_path))
             history.execute("BEGIN")
             projected = {
                 chat_id: ordinal
@@ -360,24 +394,40 @@ def ranked_item(chat_id, title, updated_ms, archived, body, rank, query, source,
     return (rank, -updated_ms), result
 
 
+def indexed_matches(cache, query, project):
+    matches = []
+    for chat_id, title, updated, archived, folder, body, rank, anchor in find_chats(cache, query, project):
+        key, item = ranked_item(chat_id, title, updated, archived, body, rank, query, "Codex", project=folder)
+        entries = previews.local_context(cache, chat_id, anchor, radius=1)
+        item["_preview"] = previews.dialogue(entries, compact=True)
+        item["variables"] = {"preview_anchor": str(anchor or "")}
+        matches.append((key, item))
+    return matches
+
+
 def local_search(query, index_only, project=None):
     CACHE.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(CACHE / "chat-search-v1.sqlite", timeout=5)) as cache:
+    with closing(sqlite3.connect(CACHE / CACHE_FILENAME, timeout=5)) as cache:
         cache.execute("PRAGMA foreign_keys = ON")
         cache.executescript(SCHEMA)
+        migrate_cache(cache)
         refresh(cache)
         if index_only:
             chats = cache.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
             with_text, messages = cache.execute("SELECT COUNT(DISTINCT chat_id), COUNT(*) FROM messages").fetchone()
             return {"chats": chats, "with_text": with_text, "messages": messages}
-        matches = []
-        for chat_id, title, updated, archived, folder, body, rank, anchor in find_chats(cache, query, project):
-            key, item = ranked_item(chat_id, title, updated, archived, body, rank, query, "Codex", project=folder)
-            entries = previews.local_context(cache, chat_id, anchor, radius=1)
-            item["_preview"] = previews.dialogue(entries, compact=True)
-            item["variables"] = {"preview_anchor": str(anchor or "")}
-            matches.append((key, item))
-        return matches
+        return indexed_matches(cache, query, project)
+
+
+def saved_local_matches(query, project):
+    try:
+        with closing(read_only(CACHE / CACHE_FILENAME)) as cache:
+            cache.execute("BEGIN")
+            if not cache.execute("SELECT EXISTS(SELECT 1 FROM chats)").fetchone()[0]:
+                return None
+            return indexed_matches(cache, query, project)
+    except (sqlite3.Error, OSError, ValueError):
+        return None
 
 
 def notice(title, subtitle):
@@ -409,18 +459,25 @@ def results(query, staged):
         return {"items": [hint], "skipknowledge": True, "variables": {"cx_pending_query": ""}}
     normalized = normalize(query)
     problems = []
+    saved_status = []
     try:
         matches = local_search(normalized, False, project)
     except (sqlite3.Error, OSError, ValueError):
-        matches = []
-        problems.append(local_history_notice())
+        matches = saved_local_matches(normalized, project)
+        if matches is None:
+            matches = []
+            problems.append(local_history_notice())
+        else:
+            detail = ("Показаны локальные чаты из сохранённого индекса."
+                      if matches else "В сохранённой истории совпадений нет.")
+            saved_status.append(notice("История пока не обновилась", detail))
 
     search_cloud = bool(query) and project is None
     if search_cloud and staged and os.environ.get("cx_pending_query") != query:
         pending = notice("Ищу в облачных чатах…", "Список обновится автоматически")
         pending["icon"] = {"path": "cloud.png"}
         previews.publish([item for _, item in matches], query, started)
-        return {"items": [pending] + [item for _, item in matches] + problems, "rerun": 0.35, "skipknowledge": True,
+        return {"items": [pending] + saved_status + [item for _, item in matches] + problems, "rerun": 0.35, "skipknowledge": True,
                 "variables": {"cx_pending_query": query}}
 
     if search_cloud:
@@ -444,7 +501,7 @@ def results(query, staged):
         unique.setdefault(item["uid"], item)
     items = list(unique.values())
     previews.publish(items, query, started)
-    items.extend(problems)
+    items = saved_status + items + problems
     return {"items": items or [notice("Чаты не найдены", "Попробуйте другое слово или фразу")],
             "skipknowledge": True, "variables": {"cx_pending_query": ""}}
 

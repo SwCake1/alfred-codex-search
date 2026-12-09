@@ -67,7 +67,7 @@ def main():
         prefix, chat_id = url.rsplit("/", 1)
         chat_id = str(UUID(chat_id))
         if prefix == "codex://threads":
-            with closing(search.read_only(search.CACHE / "chat-search-v1.sqlite")) as db:
+            with closing(search.read_only(search.CACHE / search.CACHE_FILENAME)) as db:
                 rows = previews.local_context(db, chat_id, int(anchor) if anchor else None, radius=4)
         elif prefix == cloud.ORIGIN + "/c":
             query = os.getenv("preview_query", "") if os.getenv("preview_body_match") else ""

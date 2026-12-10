@@ -22,7 +22,15 @@ CACHE = Path(os.environ.get("alfred_workflow_cache", DEFAULT_CACHE))
 CACHE_FILENAME = "chat-search-v1.sqlite"
 CHAT_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 CHAT_LIMIT = 20
+MONTHS_RU = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
+RELATIVE_DATES = ("Сегодня", "Вчера", "Позавчера")
 PROJECT_FILTER = re.compile(r'(?<!\S)(?:p|project):(?:"([^"]*)(?:"|$)|([^"\s]*))(?=\s|$)', re.I)
+LOCAL_LABELS = {
+    "codex_work_desktop": "Work на Mac",
+    "codex-tui": "Codex CLI",
+    "codex_exec": "Codex Exec",
+    "codex_vscode": "Codex в VS Code",
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -32,6 +40,7 @@ CREATE TABLE IF NOT EXISTS chats (
     updated_ms INTEGER NOT NULL,
     archived INTEGER NOT NULL,
     project TEXT NOT NULL DEFAULT '',
+    originator TEXT NOT NULL DEFAULT '',
     revision TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -50,6 +59,7 @@ class Chat:
     updated_ms: int = 0
     archived: bool = False
     project: str = ""
+    originator: str = ""
     log: Path = None
 
 
@@ -123,16 +133,16 @@ def json_lines(path):
                 yield record
 
 
-def log_project(path):
+def log_session_meta(path):
     try:
         with closing(json_lines(path)) as rows:
             first = next(rows, {})
     except OSError:
-        return ""
+        return {}
     payload = first.get("payload")
     if first.get("type") == "session_meta" and isinstance(payload, dict):
-        return project_name(payload.get("cwd"))
-    return ""
+        return payload
+    return {}
 
 
 def load_catalog():
@@ -145,15 +155,24 @@ def load_catalog():
         with read_codex_database(state_path) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
             if "id" in columns:
-                fields = ["id", "name", "title", "updated_at_ms", "updated_at", "archived", "thread_source", "cwd"]
+                fields = ["id", "name", "title", "updated_at_ms", "updated_at", "archived",
+                          "thread_source", "cwd", "originator"]
                 select = ", ".join(field if field in columns else "NULL" for field in fields)
-                for chat_id, name, title, ms, seconds, archived, source, cwd in db.execute("SELECT " + select + " FROM threads"):
+                for chat_id, name, title, ms, seconds, archived, source, cwd, originator in db.execute(
+                    "SELECT " + select + " FROM threads"
+                ):
                     if not CHAT_ID.fullmatch(chat_id):
                         continue
                     if source in ("guardian_review", "subagent"):
                         hidden.add(chat_id)
                         continue
-                    chats[chat_id] = Chat(name or title or "", ms or (seconds or 0) * 1000, bool(archived), project_name(cwd))
+                    chats[chat_id] = Chat(
+                        title=name or title or "",
+                        updated_ms=ms or (seconds or 0) * 1000,
+                        archived=bool(archived),
+                        project=project_name(cwd),
+                        originator=originator if isinstance(originator, str) else "",
+                    )
 
     index = CODEX_HOME / "session_index.jsonl"
     names = {}
@@ -171,8 +190,12 @@ def load_catalog():
                 continue
             chat = chats.setdefault(chat_id, Chat(updated_ms=modified_ms, archived=archived))
             chat.log = path
-            if not chat.project:
-                chat.project = log_project(path)
+            if not chat.project or not chat.originator:
+                metadata = log_session_meta(path)
+                chat.project = chat.project or project_name(metadata.get("cwd"))
+                originator = metadata.get("originator")
+                if not chat.originator and isinstance(originator, str):
+                    chat.originator = originator
             if not chat.title:
                 chat.title = names.get(chat_id) or ""
 
@@ -246,6 +269,8 @@ def migrate_cache(cache):
         columns = {row[1] for row in cache.execute("PRAGMA table_info(chats)")}
         if "project" not in columns:
             cache.execute("ALTER TABLE chats ADD COLUMN project TEXT NOT NULL DEFAULT ''")
+        if "originator" not in columns:
+            cache.execute("ALTER TABLE chats ADD COLUMN originator TEXT NOT NULL DEFAULT ''")
         columns = {row[1] for row in cache.execute("PRAGMA table_info(messages)")}
         if "role" not in columns:
             cache.execute("ALTER TABLE messages ADD COLUMN role TEXT")
@@ -273,7 +298,7 @@ def refresh(cache):
         catalog = load_catalog()
         previous = {
             row[0]: row[1:]
-            for row in cache.execute("SELECT id, title, updated_ms, archived, project, revision FROM chats")
+            for row in cache.execute("SELECT id, title, updated_ms, archived, project, originator, revision FROM chats")
         }
         cache.executemany("DELETE FROM chats WHERE id = ?", [(key,) for key in previous.keys() - catalog.keys()])
         for chat_id, chat in catalog.items():
@@ -282,14 +307,15 @@ def refresh(cache):
             if ordinal is not None:
                 revision = f"{history_inode}:{ordinal}:{chat.updated_ms}:{revision}"
             old = previous.get(chat_id)
-            values = (chat.title or "Чат Codex", chat.updated_ms, int(chat.archived), chat.project, revision)
+            values = (chat.title or "Чат Codex", chat.updated_ms, int(chat.archived), chat.project,
+                      chat.originator, revision)
             if old != values:
                 cache.execute(
-                    """INSERT INTO chats(id, title, search_title, updated_ms, archived, project, revision)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """INSERT INTO chats(id, title, search_title, updated_ms, archived, project, originator, revision)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                        ON CONFLICT(id) DO UPDATE SET title = excluded.title, search_title = excluded.search_title,
                            updated_ms = excluded.updated_ms, archived = excluded.archived,
-                           project = excluded.project, revision = excluded.revision""",
+                           project = excluded.project, originator = excluded.originator, revision = excluded.revision""",
                     (chat_id, values[0], normalize(chat.title), *values[1:]),
                 )
             if old is not None and old[-1] == revision:
@@ -307,10 +333,13 @@ def refresh(cache):
 def find_chats(cache, query, project):
     cache.create_function("normalize_project", 1, normalize, deterministic=True)
     project = project or ""
+    # A saved read-only cache may still have the schema from an earlier version.
+    columns = {row[1] for row in cache.execute("PRAGMA table_info(chats)")}
+    originator = "c.originator" if "originator" in columns else "''"
     if not query:
         return cache.execute(
-            """SELECT id, title, updated_ms, archived, project, NULL, 0, NULL
-               FROM chats WHERE ? = '' OR instr(normalize_project(project), ?) > 0
+            f"""SELECT id, title, updated_ms, archived, project, {originator}, NULL, 0, NULL
+               FROM chats c WHERE ? = '' OR instr(normalize_project(project), ?) > 0
                ORDER BY updated_ms DESC LIMIT ?""",
             (project, project, CHAT_LIMIT),
         ).fetchall()
@@ -334,7 +363,7 @@ def find_chats(cache, query, project):
                        row_number() OVER(PARTITION BY chat_id ORDER BY rank, message_id DESC) AS choice
                 FROM matches
             )
-            SELECT c.id, c.title, c.updated_ms, c.archived, c.project, m.body, r.rank, r.preview_id
+            SELECT c.id, c.title, c.updated_ms, c.archived, c.project, {originator}, m.body, r.rank, r.preview_id
             FROM ranked r
             JOIN chats c ON c.id = r.chat_id
             LEFT JOIN messages m ON m.id = r.message_id
@@ -373,17 +402,34 @@ def excerpt(body, query):
     return ("…" if start else "") + body[start:end] + ("…" if end < len(body) else "")
 
 
-def ranked_item(chat_id, title, updated_ms, archived, body, rank, query, source, project=""):
-    date = datetime.fromtimestamp(updated_ms / 1000).strftime("%d.%m.%Y") if updated_ms else ""
+def subtitle_date(updated_ms):
+    if not updated_ms:
+        return ""
+    updated_day = datetime.fromtimestamp(updated_ms / 1000).date()
+    today = datetime.now().date()
+    label = f"{updated_day.day} {MONTHS_RU[updated_day.month - 1]}"
+    if updated_day.year != today.year:
+        return f"{label} {updated_day.year}"
+    age = (today - updated_day).days
+    if 0 <= age < len(RELATIVE_DATES):
+        return RELATIVE_DATES[age]
+    return label
+
+
+def ranked_item(chat_id, title, updated_ms, archived, body, rank, query, source, project="", origin=""):
+    date = subtitle_date(updated_ms)
     local = source == "Codex"
     if not query:
-        summary = "Открыть в Codex" if local else "Открыть в ChatGPT"
+        summary = ""
     elif rank < 3:
-        summary = "Совпадение в названии"
+        summary = "По названию"
     else:
         summary = excerpt(body, query) if body else "Совпадение по данным ChatGPT"
     url = f"codex://threads/{chat_id}" if local else f"{cloud.ORIGIN}/c/{chat_id}"
-    label = "Codex на Mac" if local else "ChatGPT в облаке"
+    if local:
+        label = LOCAL_LABELS.get(origin, "Codex на Mac")
+    else:
+        label = "Work в облаке" if origin in ("tpp", "flora") else "ChatGPT в облаке"
     result = {
         "uid": url,
         "title": title or f"Чат {source}",
@@ -396,8 +442,9 @@ def ranked_item(chat_id, title, updated_ms, archived, body, rank, query, source,
 
 def indexed_matches(cache, query, project):
     matches = []
-    for chat_id, title, updated, archived, folder, body, rank, anchor in find_chats(cache, query, project):
-        key, item = ranked_item(chat_id, title, updated, archived, body, rank, query, "Codex", project=folder)
+    for chat_id, title, updated, archived, folder, originator, body, rank, anchor in find_chats(cache, query, project):
+        key, item = ranked_item(chat_id, title, updated, archived, body, rank, query,
+                                "Codex", project=folder, origin=originator)
         entries = previews.local_context(cache, chat_id, anchor, radius=1)
         item["_preview"] = previews.dialogue(entries, compact=True)
         item["variables"] = {"preview_anchor": str(anchor or "")}
@@ -456,9 +503,10 @@ def cloud_matches(query, normalized, project):
             rows = cloud.recent_in_project(project_id, CHAT_LIMIT, session)
 
     matches = []
-    for chat_id, title, updated_ms, archived, snippet, anchor in rows:
+    for chat_id, title, updated_ms, archived, snippet, anchor, origin in rows:
         rank = cloud_rank(title, snippet, normalized) if normalized else 0
-        key, item = ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized, "ChatGPT", project=folder)
+        key, item = ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized,
+                                "ChatGPT", project=folder, origin=origin)
         if snippet:
             heading = "Фрагмент из облачного поиска" if normalized else "Фрагмент чата"
             item["_preview"] = f"**{heading}**\n\n" + previews.message_markdown(snippet)
@@ -516,8 +564,11 @@ def results(query, staged):
 
     search_cloud = bool(query or project)
     if search_cloud and staged and os.environ.get("cx_pending_query") != pending_query:
-        pending = notice("Ищу в облачных чатах…", "Список обновится автоматически")
-        pending["icon"] = {"path": "cloud.png"}
+        pending = {
+            "title": "Ищу в облачных чатах…",
+            "valid": False,
+            "icon": {"path": "cloud.png"},
+        }
         previews.publish([item for _, item in matches], query, started)
         return {"items": [pending] + saved_status + [item for _, item in matches] + problems, "rerun": 0.35, "skipknowledge": True,
                 "variables": {"cx_pending_query": pending_query}}

@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS chats (
     title TEXT NOT NULL,
     search_title TEXT NOT NULL,
     updated_ms INTEGER NOT NULL,
+    last_message_ms INTEGER NOT NULL DEFAULT 0,
     archived INTEGER NOT NULL,
     project TEXT NOT NULL DEFAULT '',
     originator TEXT NOT NULL DEFAULT '',
@@ -218,40 +219,76 @@ def is_message(text):
     return isinstance(text, str) and bool(text.strip()) and not text.lstrip().startswith("<environment_context>")
 
 
+def user_message_text(parts):
+    text = text_parts(parts)
+    if is_message(text):
+        return text
+    if not text.strip() and any(
+        isinstance(part, dict) and part.get("type") in ("image", "localImage", "input_image")
+        for part in parts
+    ):
+        return ""
+    return None
+
+
 def projected_messages(db, chat_id):
     rows = db.execute(
-        """SELECT item_json FROM thread_items
+        """SELECT item_json, created_at_ms FROM thread_items
            WHERE thread_id = ? AND item_type IN ('userMessage', 'agentMessage')
            ORDER BY rollout_ordinal""",
         (chat_id,),
     )
-    for (raw,) in rows:
+    for raw, created_ms in rows:
         item = json.loads(raw)
-        text = text_parts(item.get("content", [])) if item["type"] == "userMessage" else item.get("text", "")
-        if is_message(text):
-            yield ("user" if item["type"] == "userMessage" else "assistant"), text
+        if item["type"] == "userMessage":
+            text = user_message_text(item.get("content", []))
+            if text is not None:
+                yield "user", text, created_ms or 0
+        elif is_message(item.get("text")):
+            yield "assistant", item["text"], created_ms or 0
+
+
+def log_timestamp_ms(entry):
+    value = entry.get("timestamp")
+    if not isinstance(value, str):
+        return 0
+    # Python 3.9 requires three or six fractional digits in ISO timestamps.
+    value = re.sub(r"\.(\d+)(?=Z$|[+-])", lambda match: "." + match[1][:6].ljust(6, "0"), value)
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    return int(timestamp.timestamp() * 1000) if timestamp.tzinfo is not None else 0
 
 
 def log_messages(path):
     if path is None:
-        return []
+        return [], 0
     messages = []
     event_messages = []
+    last_message_ms = 0
     try:
         for entry in json_lines(path):
             item = entry.get("payload") or {}
             if entry.get("type") == "response_item" and item.get("type") == "message":
-                if item.get("role") in ("user", "assistant") and item.get("channel") not in ("analysis", "summary"):
-                    text = text_parts(item.get("content", []))
-                    if is_message(text):
-                        messages.append((item["role"], text))
+                role = item.get("role")
+                if role not in ("user", "assistant") or item.get("channel") in ("analysis", "summary"):
+                    continue
+                parts = item.get("content", [])
+                text = user_message_text(parts) if role == "user" else text_parts(parts)
+                if text is not None and (role == "user" or is_message(text)):
+                    last_message_ms = max(last_message_ms, log_timestamp_ms(entry))
+                    if text:
+                        messages.append((role, text))
             elif entry.get("type") == "event_msg" and item.get("type") in ("user_message", "agent_message"):
                 text = item.get("message", "")
                 if is_message(text):
-                    event_messages.append(("user" if item["type"] == "user_message" else "assistant", text))
+                    role = "user" if item["type"] == "user_message" else "assistant"
+                    event_messages.append((role, text))
+                    last_message_ms = max(last_message_ms, log_timestamp_ms(entry))
     except FileNotFoundError:
-        return []
-    return messages or event_messages
+        return [], 0
+    return messages or event_messages, last_message_ms
 
 
 def file_revision(path):
@@ -272,6 +309,9 @@ def migrate_cache(cache):
             cache.execute("ALTER TABLE chats ADD COLUMN project TEXT NOT NULL DEFAULT ''")
         if "originator" not in columns:
             cache.execute("ALTER TABLE chats ADD COLUMN originator TEXT NOT NULL DEFAULT ''")
+        if "last_message_ms" not in columns:
+            cache.execute("ALTER TABLE chats ADD COLUMN last_message_ms INTEGER NOT NULL DEFAULT 0")
+            cache.execute("UPDATE chats SET revision = 'reindex-with-message-dates'")
         columns = {row[1] for row in cache.execute("PRAGMA table_info(messages)")}
         if "role" not in columns:
             cache.execute("ALTER TABLE messages ADD COLUMN role TEXT")
@@ -321,9 +361,14 @@ def refresh(cache):
                 )
             if old is not None and old[-1] == revision:
                 continue
-            messages = list(projected_messages(history, chat_id)) if ordinal is not None else []
-            if not messages:
-                messages = log_messages(chat.log)
+            projected_entries = list(projected_messages(history, chat_id)) if ordinal is not None else []
+            messages = [(role, body) for role, body, _ in projected_entries if body]
+            last_message_ms = max((date for _, _, date in projected_entries), default=0)
+            if not messages or not last_message_ms:
+                rollout_messages, rollout_date = log_messages(chat.log)
+                messages = messages or rollout_messages
+                last_message_ms = max(last_message_ms, rollout_date)
+            cache.execute("UPDATE chats SET last_message_ms = ? WHERE id = ?", (last_message_ms, chat_id))
             cache.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
             cache.executemany(
                 "INSERT INTO messages(chat_id, body, search_body, role) VALUES (?, ?, ?, ?)",
@@ -337,11 +382,13 @@ def find_chats(cache, query, project):
     # A saved read-only cache may still have the schema from an earlier version.
     columns = {row[1] for row in cache.execute("PRAGMA table_info(chats)")}
     originator = "c.originator" if "originator" in columns else "''"
+    # A cache from before message dates cannot supply a date until its first refresh.
+    date = "c.last_message_ms" if "last_message_ms" in columns else "CAST(0 AS INTEGER)"
     if not query:
         return cache.execute(
-            f"""SELECT id, title, updated_ms, archived, project, {originator}, NULL, 0, NULL
+            f"""SELECT id, title, {date} AS message_date, archived, project, {originator}, NULL, 0, NULL
                FROM chats c WHERE ? = '' OR instr(normalize_project(project), ?) > 0
-               ORDER BY updated_ms DESC LIMIT ?""",
+               ORDER BY message_date DESC LIMIT ?""",
             (project, project, CHAT_LIMIT),
         ).fetchall()
 
@@ -364,12 +411,12 @@ def find_chats(cache, query, project):
                        row_number() OVER(PARTITION BY chat_id ORDER BY rank, message_id DESC) AS choice
                 FROM matches
             )
-            SELECT c.id, c.title, c.updated_ms, c.archived, c.project, {originator}, m.body, r.rank, r.preview_id
+            SELECT c.id, c.title, {date} AS message_date, c.archived, c.project, {originator}, m.body, r.rank, r.preview_id
             FROM ranked r
             JOIN chats c ON c.id = r.chat_id
             LEFT JOIN messages m ON m.id = r.message_id
             WHERE r.choice = 1 AND (? = '' OR instr(normalize_project(c.project), ?) > 0)
-            ORDER BY r.rank, c.updated_ms DESC
+            ORDER BY r.rank, message_date DESC
             LIMIT ?""",
         (query, query, *terms, query, *terms, project, project, CHAT_LIMIT),
     ).fetchall()
@@ -403,23 +450,25 @@ def excerpt(body, query):
     return ("…" if start else "") + body[start:end] + ("…" if end < len(body) else "")
 
 
-def subtitle_date(updated_ms):
-    if not updated_ms:
+def subtitle_date(date_ms):
+    if not date_ms:
         return ""
-    updated_day = datetime.fromtimestamp(updated_ms / 1000).date()
+    day = datetime.fromtimestamp(date_ms / 1000).date()
     today = datetime.now().date()
-    label = f"{updated_day.day} {MONTHS_RU[updated_day.month - 1]}"
-    if updated_day.year != today.year:
-        return f"{label} {updated_day.year}"
-    age = (today - updated_day).days
+    label = f"{day.day} {MONTHS_RU[day.month - 1]}"
+    if day.year != today.year:
+        return f"{label} {day.year}"
+    age = (today - day).days
     if 0 <= age < len(RELATIVE_DATES):
         return RELATIVE_DATES[age]
     return label
 
 
-def ranked_item(chat_id, title, updated_ms, archived, body, rank, query, source, project="", origin=""):
-    date = subtitle_date(updated_ms)
+def ranked_item(chat_id, title, date_ms, archived, body, rank, query, source, project="", origin=""):
+    date = subtitle_date(date_ms)
     local = source == "Codex"
+    if date and not local:
+        date = f"Обновлён {date.lower()}"
     if not query:
         summary = ""
     elif rank < 3:
@@ -438,13 +487,13 @@ def ranked_item(chat_id, title, updated_ms, archived, body, rank, query, source,
         "arg": url,
         "icon": {"path": "local.png" if local else "cloud.png"},
     }
-    return (rank, -updated_ms), result
+    return (rank, -date_ms), result
 
 
 def indexed_matches(cache, query, project):
     matches = []
-    for chat_id, title, updated, archived, folder, originator, body, rank, anchor in find_chats(cache, query, project):
-        key, item = ranked_item(chat_id, title, updated, archived, body, rank, query,
+    for chat_id, title, date_ms, archived, folder, originator, body, rank, anchor in find_chats(cache, query, project):
+        key, item = ranked_item(chat_id, title, date_ms, archived, body, rank, query,
                                 "Codex", project=folder, origin=originator)
         entries = previews.local_context(cache, chat_id, anchor, radius=1)
         item["_preview"] = previews.dialogue(entries)

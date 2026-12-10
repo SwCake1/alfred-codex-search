@@ -22,7 +22,7 @@ CACHE = Path(os.environ.get("alfred_workflow_cache", DEFAULT_CACHE))
 CACHE_FILENAME = "chat-search-v1.sqlite"
 CHAT_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 CHAT_LIMIT = 20
-PROJECT_FILTER = re.compile(r'(?<!\S)project:(?:"([^"]*)(?:"|$)|([^"\s]*))(?=\s|$)', re.I)
+PROJECT_FILTER = re.compile(r'(?<!\S)(?:p|project):(?:"([^"]*)(?:"|$)|([^"\s]*))(?=\s|$)', re.I)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -375,13 +375,13 @@ def excerpt(body, query):
 
 def ranked_item(chat_id, title, updated_ms, archived, body, rank, query, source, project=""):
     date = datetime.fromtimestamp(updated_ms / 1000).strftime("%d.%m.%Y") if updated_ms else ""
+    local = source == "Codex"
     if not query:
-        summary = "Открыть в Codex"
+        summary = "Открыть в Codex" if local else "Открыть в ChatGPT"
     elif rank < 3:
         summary = "Совпадение в названии"
     else:
         summary = excerpt(body, query) if body else "Совпадение по данным ChatGPT"
-    local = source == "Codex"
     url = f"codex://threads/{chat_id}" if local else f"{cloud.ORIGIN}/c/{chat_id}"
     label = "Codex на Mac" if local else "ChatGPT в облаке"
     result = {
@@ -434,6 +434,47 @@ def notice(title, subtitle):
     return {"title": title, "subtitle": subtitle, "valid": False}
 
 
+def cloud_matches(query, normalized, project):
+    folder = ""
+    if project is None:
+        rows = cloud.search(query)
+    else:
+        session = cloud.chatgpt_session()
+        catalog = cloud.project_catalog(CACHE, session)
+        choices = [(project_id, name) for project_id, name in catalog.items() if project in normalize(name)]
+        exact = [(project_id, name) for project_id, name in choices if project == normalize(name)]
+        choices = exact or choices
+        if not choices:
+            return [], []
+        if len(choices) > 1:
+            names = ", ".join(sorted(name for _, name in choices)[:3])
+            return [], [notice("Уточните имя проекта ChatGPT", names)]
+        project_id, folder = choices[0]
+        if query:
+            rows = cloud.search(query, project_id, session)
+        else:
+            rows = cloud.recent_in_project(project_id, CHAT_LIMIT, session)
+
+    matches = []
+    for chat_id, title, updated_ms, archived, snippet, anchor in rows:
+        rank = cloud_rank(title, snippet, normalized) if normalized else 0
+        key, item = ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized, "ChatGPT", project=folder)
+        if snippet:
+            heading = "Фрагмент из облачного поиска" if normalized else "Фрагмент чата"
+            item["_preview"] = f"**{heading}**\n\n" + previews.message_markdown(snippet)
+        elif normalized and rank < 3:
+            item["_preview"] = "Совпадение в названии чата"
+        elif normalized:
+            item["_preview"] = "Совпадение по данным ChatGPT"
+        else:
+            item["_preview"] = "⌘Enter — читать диалог в Alfred."
+        body_match = bool(normalized) and (rank >= 3 or cloud_rank("", snippet, normalized) < 5)
+        item["variables"] = {"preview_anchor": anchor if body_match else "",
+                             "preview_body_match": "1" if body_match else ""}
+        matches.append((key, item))
+    return matches, []
+
+
 def local_history_notice():
     title = "Локальные чаты Codex недоступны"
     retry = "Повторите поиск чуть позже."
@@ -453,9 +494,10 @@ def local_history_notice():
 
 def results(query, staged):
     started = time.time_ns()
+    pending_query = query
     query, project = split_project_filter(query)
     if project == "":
-        hint = notice("Укажите проект после project:", "Например, project:vkclient")
+        hint = notice("Укажите проект после p:", "Например, p:website")
         return {"items": [hint], "skipknowledge": True, "variables": {"cx_pending_query": ""}}
     normalized = normalize(query)
     problems = []
@@ -472,28 +514,22 @@ def results(query, staged):
                       if matches else "В сохранённой истории совпадений нет.")
             saved_status.append(notice("История пока не обновилась", detail))
 
-    search_cloud = bool(query) and project is None
-    if search_cloud and staged and os.environ.get("cx_pending_query") != query:
+    search_cloud = bool(query or project)
+    if search_cloud and staged and os.environ.get("cx_pending_query") != pending_query:
         pending = notice("Ищу в облачных чатах…", "Список обновится автоматически")
         pending["icon"] = {"path": "cloud.png"}
         previews.publish([item for _, item in matches], query, started)
         return {"items": [pending] + saved_status + [item for _, item in matches] + problems, "rerun": 0.35, "skipknowledge": True,
-                "variables": {"cx_pending_query": query}}
+                "variables": {"cx_pending_query": pending_query}}
 
     if search_cloud:
         try:
-            for chat_id, title, updated_ms, archived, snippet, anchor in cloud.search(query):
-                rank = cloud_rank(title, snippet, normalized)
-                key, item = ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized, "ChatGPT")
-                item["_preview"] = ("**Фрагмент из облачного поиска**\n\n" + previews.message_markdown(snippet)
-                                    if snippet else "Совпадение в названии чата")
-                body_match = rank >= 3 or cloud_rank("", snippet, normalized) < 5
-                item["variables"] = {"preview_anchor": anchor if body_match else "",
-                                     "preview_body_match": "1" if body_match else ""}
-                matches.append((key, item))
+            remote_matches, remote_problems = cloud_matches(query, normalized, project)
+            matches.extend(remote_matches)
+            problems.extend(remote_problems)
         except cloud.CloudUnavailable as error:
             problems.append(notice("Облачный поиск недоступен", str(error)))
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             problems.append(notice("Облачный поиск недоступен", "Не удалось прочитать ответ сервера или Codex CLI."))
     matches.sort(key=itemgetter(0))
     unique = {}

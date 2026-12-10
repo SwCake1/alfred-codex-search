@@ -199,7 +199,6 @@ def conversation_rows(data, id_field):
         updated_ms = 0
         if isinstance(updated, (int, float)) and math.isfinite(updated) and 0 < updated < 253402300799:
             updated_ms = int(updated * 1000)
-        anchor = (payload.get("message_id") or "") if isinstance(payload, dict) else ""
         items.append((chat_id, row.get("title") or "", updated_ms, bool(row.get("is_archived")),
-                      unescape(snippet), anchor, row.get("conversation_origin")))
+                      unescape(snippet), row.get("conversation_origin")))
     return items

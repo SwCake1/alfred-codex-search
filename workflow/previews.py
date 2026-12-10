@@ -45,13 +45,13 @@ def message_markdown(body):
     return body + "\n" + fence if fence else body
 
 
-def dialogue(entries, compact=False):
+def dialogue(entries):
     parts = []
     for role, body, focus in entries:
         label = "Вы" if role == "user" else "Ассистент"
         if focus:
             label += " · Совпадение"
-        if compact and not focus and len(body) > 3500:
+        if not focus and len(body) > 3500:
             body = body[:3500] + "…"
         parts.append(f"**{label}**\n\n{message_markdown(body)}")
     return "\n\n".join(parts) or "Текст сообщений недоступен."
@@ -89,14 +89,11 @@ def expire(root, idle_seconds=1800, owner_fd=None):
         time.sleep(remaining)
 
 
-def publish(items, query, started):
-    for item in items:
-        item["variables"].update(preview_url=item["arg"], preview_title=item["title"], preview_query=query)
-        item["mods"] = {"cmd": {"valid": True, "subtitle": "Читать диалог в Alfred"}}
+def publish(items, started):
     try:
         write_quicklook(items, started)
     except OSError:
-        # Opening a chat or its Text View still works when temporary storage is unavailable.
+        # The chat link remains usable if temporary storage is unavailable.
         pass
     finally:
         for item in items:
@@ -125,7 +122,6 @@ def write_quicklook(items, started):
                 os.replace(f.name, path)
             current.add(path)
             item["quicklookurl"] = str(path)
-            item["variables"]["preview_file"] = str(path)
         if last and int(last) > started:
             return
         lock.seek(0)

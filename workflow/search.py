@@ -25,6 +25,7 @@ CHAT_LIMIT = 20
 MONTHS_RU = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
 RELATIVE_DATES = ("Сегодня", "Вчера", "Позавчера")
 PROJECT_FILTER = re.compile(r'(?<!\S)(?:p|project):(?:"([^"]*)(?:"|$)|([^"\s]*))(?=\s|$)', re.I)
+SOURCE_FILTER = re.compile(r'(?<!\S)([lcс]):', re.I)
 LOCAL_LABELS = {
     "codex_work_desktop": "Work на Mac",
     "codex-tui": "Codex CLI",
@@ -446,8 +447,7 @@ def indexed_matches(cache, query, project):
         key, item = ranked_item(chat_id, title, updated, archived, body, rank, query,
                                 "Codex", project=folder, origin=originator)
         entries = previews.local_context(cache, chat_id, anchor, radius=1)
-        item["_preview"] = previews.dialogue(entries, compact=True)
-        item["variables"] = {"preview_anchor": str(anchor or "")}
+        item["_preview"] = previews.dialogue(entries)
         matches.append((key, item))
     return matches
 
@@ -503,7 +503,7 @@ def cloud_matches(query, normalized, project):
             rows = cloud.recent_in_project(project_id, CHAT_LIMIT, session)
 
     matches = []
-    for chat_id, title, updated_ms, archived, snippet, anchor, origin in rows:
+    for chat_id, title, updated_ms, archived, snippet, origin in rows:
         rank = cloud_rank(title, snippet, normalized) if normalized else 0
         key, item = ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized,
                                 "ChatGPT", project=folder, origin=origin)
@@ -515,10 +515,7 @@ def cloud_matches(query, normalized, project):
         elif normalized:
             item["_preview"] = "Совпадение по данным ChatGPT"
         else:
-            item["_preview"] = "⌘Enter — читать диалог в Alfred."
-        body_match = bool(normalized) and (rank >= 3 or cloud_rank("", snippet, normalized) < 5)
-        item["variables"] = {"preview_anchor": anchor if body_match else "",
-                             "preview_body_match": "1" if body_match else ""}
+            item["_preview"] = "Фрагмент чата недоступен."
         matches.append((key, item))
     return matches, []
 
@@ -544,33 +541,45 @@ def results(query, staged):
     started = time.time_ns()
     pending_query = query
     query, project = split_project_filter(query)
+    source_markers = {marker.casefold() for marker in SOURCE_FILTER.findall(query)}
+    local_only = "l" in source_markers
+    cloud_only = bool(source_markers & {"c", "с"})
+    query = clean(SOURCE_FILTER.sub("", query))
+    hint = None
     if project == "":
         hint = notice("Укажите проект после p:", "Например, p:website")
+    elif local_only and cloud_only:
+        hint = notice("Выберите один источник", "l: — локальные чаты, c: — облачные")
+    elif cloud_only and not (query or project):
+        hint = notice("Введите запрос для облачного поиска", "Например, c:навигация")
+    if hint is not None:
         return {"items": [hint], "skipknowledge": True, "variables": {"cx_pending_query": ""}}
     normalized = normalize(query)
+    matches = []
     problems = []
-    saved_status = []
-    try:
-        matches = local_search(normalized, False, project)
-    except (sqlite3.Error, OSError, ValueError):
-        matches = saved_local_matches(normalized, project)
-        if matches is None:
-            matches = []
-            problems.append(local_history_notice())
-        else:
-            detail = ("Показаны локальные чаты из сохранённого индекса."
-                      if matches else "В сохранённой истории совпадений нет.")
-            saved_status.append(notice("История пока не обновилась", detail))
+    status_notices = []
+    if not cloud_only:
+        try:
+            matches = local_search(normalized, False, project)
+        except (sqlite3.Error, OSError, ValueError):
+            matches = saved_local_matches(normalized, project)
+            if matches is None:
+                matches = []
+                problems.append(local_history_notice())
+            else:
+                detail = ("Показаны локальные чаты из сохранённого индекса."
+                          if matches else "В сохранённой истории совпадений нет.")
+                status_notices.append(notice("История пока не обновилась", detail))
 
-    search_cloud = bool(query or project)
+    search_cloud = not local_only and bool(query or project)
     if search_cloud and staged and os.environ.get("cx_pending_query") != pending_query:
         pending = {
             "title": "Ищу в облачных чатах…",
             "valid": False,
             "icon": {"path": "cloud.png"},
         }
-        previews.publish([item for _, item in matches], query, started)
-        return {"items": [pending] + saved_status + [item for _, item in matches] + problems, "rerun": 0.35, "skipknowledge": True,
+        previews.publish([item for _, item in matches], started)
+        return {"items": [pending] + status_notices + [item for _, item in matches] + problems, "rerun": 0.35, "skipknowledge": True,
                 "variables": {"cx_pending_query": pending_query}}
 
     if search_cloud:
@@ -579,16 +588,16 @@ def results(query, staged):
             matches.extend(remote_matches)
             problems.extend(remote_problems)
         except cloud.CloudUnavailable as error:
-            problems.append(notice("Облачный поиск недоступен", str(error)))
+            status_notices.insert(0, notice("Облачный поиск недоступен", str(error)))
         except (OSError, ValueError, KeyError, TypeError):
-            problems.append(notice("Облачный поиск недоступен", "Не удалось прочитать ответ сервера или Codex CLI."))
+            status_notices.insert(0, notice("Облачный поиск недоступен", "Не удалось прочитать ответ сервера или Codex CLI."))
     matches.sort(key=itemgetter(0))
     unique = {}
     for _, item in matches:
         unique.setdefault(item["uid"], item)
     items = list(unique.values())
-    previews.publish(items, query, started)
-    items = saved_status + items + problems
+    previews.publish(items, started)
+    items = status_notices + items + problems
     return {"items": items or [notice("Чаты не найдены", "Попробуйте другое слово или фразу")],
             "skipknowledge": True, "variables": {"cx_pending_query": ""}}
 

@@ -8,29 +8,6 @@
 	<string>Tools</string>
 	<key>connections</key>
 	<dict>
-		<key>9E806A1E-8E8B-48BE-AA50-0EF2A02CE602</key>
-		<array>
-			<dict>
-				<key>destinationuid</key>
-				<string>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</string>
-				<key>modifiers</key>
-				<integer>0</integer>
-				<key>modifiersubtext</key>
-				<string></string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-			<dict>
-				<key>destinationuid</key>
-				<string>7319B849-4102-4DC6-AD49-833DFB369ED0</string>
-				<key>modifiers</key>
-				<integer>1048576</integer>
-				<key>modifiersubtext</key>
-				<string>Читать диалог в Alfred</string>
-				<key>vitoclose</key>
-				<false/>
-			</dict>
-		</array>
 		<key>20B36B69-0646-4F92-A807-6C42DB036F78</key>
 		<array>
 			<dict>
@@ -43,13 +20,29 @@
 				<key>vitoclose</key>
 				<false/>
 			</dict>
+		</array>
+		<key>9E806A1E-8E8B-48BE-AA50-0EF2A02CE602</key>
+		<array>
 			<dict>
 				<key>destinationuid</key>
-				<string>7319B849-4102-4DC6-AD49-833DFB369ED0</string>
+				<string>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</string>
 				<key>modifiers</key>
-				<integer>1048576</integer>
+				<integer>0</integer>
 				<key>modifiersubtext</key>
-				<string>Читать диалог в Alfred</string>
+				<string></string>
+				<key>vitoclose</key>
+				<false/>
+			</dict>
+		</array>
+		<key>B725CCA9-A97A-4133-9C8F-7851272CBF73</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>9E806A1E-8E8B-48BE-AA50-0EF2A02CE602</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
 				<key>vitoclose</key>
 				<false/>
 			</dict>
@@ -65,6 +58,32 @@
 	<string>Codex Chat Search</string>
 	<key>objects</key>
 	<array>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>concurrently</key>
+				<false/>
+				<key>escaping</key>
+				<integer>127</integer>
+				<key>script</key>
+				<string>case "$1" in
+  codex://threads/*|https://chatgpt.com/c/*) exec /usr/bin/open -b com.openai.codex "$1" ;;
+  *) exit 1 ;;
+esac</string>
+				<key>scriptargtype</key>
+				<integer>1</integer>
+				<key>scriptfile</key>
+				<string></string>
+				<key>type</key>
+				<integer>0</integer>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.action.script</string>
+			<key>uid</key>
+			<string>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</string>
+			<key>version</key>
+			<integer>2</integer>
+		</dict>
 		<dict>
 			<key>config</key>
 			<dict>
@@ -166,96 +185,72 @@
 		<dict>
 			<key>config</key>
 			<dict>
-				<key>concurrently</key>
+				<key>action</key>
+				<integer>0</integer>
+				<key>argument</key>
+				<integer>0</integer>
+				<key>focusedappvariable</key>
 				<false/>
-				<key>escaping</key>
-				<integer>127</integer>
-				<key>script</key>
-				<string>case "$1" in
-  codex://threads/*|https://chatgpt.com/c/*) exec /usr/bin/open -b com.openai.codex "$1" ;;
-  *) exit 1 ;;
-esac</string>
-				<key>scriptargtype</key>
-				<integer>1</integer>
-				<key>scriptfile</key>
+				<key>focusedappvariablename</key>
 				<string></string>
-				<key>type</key>
+				<key>hotkey</key>
+				<integer>40</integer>
+				<key>hotmod</key>
+				<integer>524288</integer>
+				<key>hotstring</key>
+				<string>K</string>
+				<key>leftcursor</key>
+				<false/>
+				<key>modsmode</key>
+				<integer>0</integer>
+				<key>relatedAppsMode</key>
 				<integer>0</integer>
 			</dict>
 			<key>type</key>
-			<string>alfred.workflow.action.script</string>
+			<string>alfred.workflow.trigger.hotkey</string>
 			<key>uid</key>
-			<string>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</string>
+			<string>B725CCA9-A97A-4133-9C8F-7851272CBF73</string>
 			<key>version</key>
-			<integer>1</integer>
-		</dict>
-		<dict>
-			<key>type</key>
-			<string>alfred.workflow.userinterface.text</string>
-			<key>version</key>
-			<integer>1</integer>
-			<key>uid</key>
-			<string>7319B849-4102-4DC6-AD49-833DFB369ED0</string>
-			<key>config</key>
-			<dict>
-				<key>behaviour</key>
-				<integer>2</integer>
-				<key>fontmode</key>
-				<integer>0</integer>
-				<key>fontsizing</key>
-				<integer>0</integer>
-				<key>footertext</key>
-				<string>Esc — вернуться к результатам</string>
-				<key>inputfile</key>
-				<string>preview_view.py</string>
-				<key>inputtype</key>
-				<integer>1</integer>
-				<key>loadingtext</key>
-				<string>Загружаю диалог…</string>
-				<key>outputmode</key>
-				<integer>0</integer>
-				<key>scriptinput</key>
-				<integer>0</integer>
-				<key>stackview</key>
-				<true/>
-			</dict>
+			<integer>2</integer>
 		</dict>
 	</array>
 	<key>readme</key>
-	<string>Введите латинскую c или русскую с, пробел и запрос. Сначала появятся локальные чаты. Когда ответит ChatGPT, совпадения в названиях и сообщениях будут отсортированы по точности, внутри каждого уровня — по дате обновления. Облачные результаты, для которых совпадение не видно в названии или фрагменте, идут последними. В начале подписи виден тип чата. Для локальных чатов также показывается папка проекта. Запрос c p:website навигация ищет внутри локальной папки и облачного проекта. Имя облачного проекта видно в подписи при поиске с p:. Enter открывает выбранный чат в приложении ChatGPT. Без запроса показаны недавние локальные чаты. Для облачного поиска нужен вход через codex login. Shift открывает Quick Look. Стрелки переключают результаты. ⌘Enter открывает диалог в Alfred. Оба режима показывают Markdown. Esc возвращает к списку.</string>
+	<string>Нажмите ⌥K, чтобы открыть строку поиска. Введите латинскую c или русскую с, пробел и запрос. Сначала появятся локальные чаты. Когда ответит ChatGPT, совпадения в названиях и сообщениях будут отсортированы по точности, внутри каждого уровня — по дате обновления. Облачные результаты, для которых совпадение не видно в названии или фрагменте, идут последними. В начале подписи виден тип чата. Для локальных чатов также показывается папка проекта. Запрос c p:website навигация ищет внутри локальной папки и облачного проекта. Имя облачного проекта видно в подписи при поиске с p:. l: ищет только локально, c: — только в облаке. Оба фильтра работают с p:. Enter открывает выбранный чат в приложении ChatGPT. Без запроса показаны недавние локальные чаты. Для облачного поиска нужен вход через codex login. Shift открывает Quick Look с предпросмотром Markdown. Стрелки переключают результаты. Esc возвращает к списку.</string>
 	<key>uidata</key>
 	<dict>
+		<key>20B36B69-0646-4F92-A807-6C42DB036F78</key>
+		<dict>
+			<key>xpos</key>
+			<real>60.0</real>
+			<key>ypos</key>
+			<real>200.0</real>
+		</dict>
 		<key>9E806A1E-8E8B-48BE-AA50-0EF2A02CE602</key>
 		<dict>
 			<key>xpos</key>
-			<integer>60</integer>
+			<real>60.0</real>
 			<key>ypos</key>
-			<integer>80</integer>
+			<real>80.0</real>
+		</dict>
+		<key>B725CCA9-A97A-4133-9C8F-7851272CBF73</key>
+		<dict>
+			<key>xpos</key>
+			<real>75.0</real>
+			<key>ypos</key>
+			<real>340.0</real>
 		</dict>
 		<key>E2056FC4-07FB-40F7-BC1E-53DB48DAB7D1</key>
 		<dict>
 			<key>xpos</key>
-			<integer>300</integer>
+			<real>300.0</real>
 			<key>ypos</key>
-			<integer>80</integer>
-		</dict>
-		<key>20B36B69-0646-4F92-A807-6C42DB036F78</key>
-		<dict>
-			<key>xpos</key>
-			<integer>60</integer>
-			<key>ypos</key>
-			<integer>200</integer>
-		</dict>
-		<key>7319B849-4102-4DC6-AD49-833DFB369ED0</key>
-		<dict>
-			<key>xpos</key>
-			<integer>300</integer>
-			<key>ypos</key>
-			<integer>200</integer>
+			<real>80.0</real>
 		</dict>
 	</dict>
+	<key>userconfigurationconfig</key>
+	<array/>
 	<key>version</key>
-	<string>1.7.4</string>
+	<string>1.8.2</string>
 	<key>webaddress</key>
 	<string></string>
 </dict>

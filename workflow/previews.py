@@ -5,31 +5,16 @@ import re
 import string
 import subprocess
 import sys
-import time
 import tempfile
+import time
 from datetime import datetime
 from itertools import chain
 from pathlib import Path
 
+from matching import clean, fold
+
 
 MONTHS_RU = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
-
-
-def local_context(db, chat_id, anchor, radius):
-    columns = {column[1] for column in db.execute("PRAGMA table_info(messages)")}
-    date = "sent_at_ms" if "sent_at_ms" in columns else "0"
-    role = "role" if "role" in columns else "NULL"
-    fields = f"SELECT id, {role}, body, {date} FROM messages WHERE chat_id = ?"
-    if anchor is None:
-        limit = 2 * radius + 1
-        rows = db.execute(fields + " ORDER BY id DESC LIMIT ?", (chat_id, limit + 1)).fetchall()
-        entries = [(role, body, sent_at, False) for _, role, body, sent_at in reversed(rows[:limit])]
-        return entries, len(rows) > limit, False
-    previous = db.execute(fields + " AND id <= ? ORDER BY id DESC LIMIT ?", (chat_id, anchor, radius + 2)).fetchall()
-    following = db.execute(fields + " AND id > ? ORDER BY id LIMIT ?", (chat_id, anchor, radius + 1)).fetchall()
-    rows = list(reversed(previous[:radius + 1])) + following[:radius]
-    entries = [(role, body, sent_at, mid == anchor) for mid, role, body, sent_at in rows]
-    return entries, len(previous) > radius + 1, len(following) > radius
 
 
 def escape_markdown(text):
@@ -39,8 +24,8 @@ def escape_markdown(text):
 def highlighted_excerpt(body, query, limit=280):
     if not query:
         return ""
-    text = " ".join(body.split())
-    folded = text.casefold().replace("ё", "е")
+    text = clean(body)
+    folded = fold(text)
     terms = [query] if query in folded else sorted(set(query.split()), key=lambda term: (-len(term), term))
     hits = re.finditer("|".join(map(re.escape, terms)), folded)
     first_hit = next(hits, None)
@@ -70,7 +55,7 @@ def highlighted_excerpt(body, query, limit=280):
 
 
 def document(title, content, query=""):
-    title = highlighted_excerpt(title, query, limit=None) or escape_markdown(" ".join(title.split()))
+    title = highlighted_excerpt(title, query, limit=None) or escape_markdown(clean(title))
     return f"# {title}\n\n{content}\n"
 
 
@@ -123,6 +108,21 @@ def dialogue(entries, query, earlier, later):
     return "\n\n".join(parts) or "Текст сообщений недоступен."
 
 
+def cloud_fragment(snippet, query, rank):
+    if snippet:
+        heading = "Фрагмент из облачного поиска" if query else "Фрагмент чата"
+        fragment = message_markdown(snippet)
+        focus = highlighted_excerpt(snippet, query)
+        if focus:
+            fragment = f"> {focus}\n\n{fragment}"
+        return f"**{heading}**\n\n{fragment}"
+    if query and rank < 3:
+        return "Совпадение в названии чата"
+    if query:
+        return "Совпадение по данным ChatGPT"
+    return "Фрагмент чата недоступен."
+
+
 def preview_dir():
     return Path(tempfile.gettempdir()) / ("alfred-codex-chat-previews-" + str(os.getuid()))
 
@@ -139,6 +139,12 @@ def start_cleanup(root):
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def remove_old_previews(root, keep=()):
+    for path in root.iterdir():
+        if path not in keep and (path.suffix in (".md", ".txt") or path.name.startswith(".write-")):
+            path.unlink()
+
+
 def expire(root, idle_seconds=1800, owner_fd=None):
     while True:
         with (root / ".generation").open("r+") as lock:
@@ -146,9 +152,7 @@ def expire(root, idle_seconds=1800, owner_fd=None):
             deadline = os.fstat(lock.fileno()).st_mtime + idle_seconds
             remaining = deadline - time.time()
             if remaining <= 0:
-                for path in root.iterdir():
-                    if path.suffix in (".md", ".txt") or path.name.startswith(".write-"):
-                        path.unlink()
+                remove_old_previews(root)
                 if owner_fd is not None:
                     os.close(owner_fd)
                 return
@@ -169,7 +173,7 @@ def publish(items, started):
 def preview_filename(title, digest):
     # Keep the filename readable, unique and safe as a single path component.
     title = re.sub(r"[/:\x00-\x1f\x7f]", " ", title)
-    title = " ".join(title.split()).encode()[:180].decode(errors="ignore").strip(" .")
+    title = clean(title).encode()[:180].decode(errors="ignore").strip(" .")
     return f"{title or 'Чат'} · {digest[:12]}.md"
 
 
@@ -182,10 +186,10 @@ def write_quicklook(items, started):
         fcntl.flock(lock, fcntl.LOCK_EX)
         lock.seek(0)
         last = lock.read().strip()
+        if last and int(last) > started:
+            return
         current = set()
         for item in items:
-            if last and int(last) > started:
-                continue
             text = item["_preview"]
             digest = hashlib.sha256((item["uid"] + "\0" + text).encode()).hexdigest()
             path = root / preview_filename(item["title"], digest)
@@ -195,17 +199,13 @@ def write_quicklook(items, started):
                 os.replace(f.name, path)
             current.add(path)
             item["quicklookurl"] = str(path)
-        if last and int(last) > started:
-            return
         lock.seek(0)
         lock.truncate()
         lock.write(str(started))
         lock.flush()
         if current:
             start_cleanup(root)
-        for path in root.iterdir():
-            if (path.suffix in (".md", ".txt") or path.name.startswith(".write-")) and path not in current:
-                path.unlink()
+        remove_old_previews(root, current)
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--cleanup"]:

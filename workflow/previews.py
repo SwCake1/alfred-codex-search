@@ -7,25 +7,83 @@ import subprocess
 import sys
 import time
 import tempfile
+from datetime import datetime
+from itertools import chain
 from pathlib import Path
 
 
+MONTHS_RU = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
+
+
 def local_context(db, chat_id, anchor, radius):
-    fields = "SELECT id, role, body FROM messages WHERE chat_id = ?"
+    columns = {column[1] for column in db.execute("PRAGMA table_info(messages)")}
+    date = "sent_at_ms" if "sent_at_ms" in columns else "0"
+    role = "role" if "role" in columns else "NULL"
+    fields = f"SELECT id, {role}, body, {date} FROM messages WHERE chat_id = ?"
     if anchor is None:
-        rows = db.execute(fields + " ORDER BY id DESC LIMIT ?", (chat_id, 2 * radius + 1)).fetchall()
-        return [(role, body, False) for _, role, body in reversed(rows)]
-    previous = db.execute(fields + " AND id <= ? ORDER BY id DESC LIMIT ?",
-                          (chat_id, anchor, radius + 1)).fetchall()
-    following = db.execute(fields + " AND id > ? ORDER BY id LIMIT ?", (chat_id, anchor, radius)).fetchall()
-    return [(role, body, mid == anchor) for mid, role, body in list(reversed(previous)) + following]
+        limit = 2 * radius + 1
+        rows = db.execute(fields + " ORDER BY id DESC LIMIT ?", (chat_id, limit + 1)).fetchall()
+        entries = [(role, body, sent_at, False) for _, role, body, sent_at in reversed(rows[:limit])]
+        return entries, len(rows) > limit, False
+    previous = db.execute(fields + " AND id <= ? ORDER BY id DESC LIMIT ?", (chat_id, anchor, radius + 2)).fetchall()
+    following = db.execute(fields + " AND id > ? ORDER BY id LIMIT ?", (chat_id, anchor, radius + 1)).fetchall()
+    rows = list(reversed(previous[:radius + 1])) + following[:radius]
+    entries = [(role, body, sent_at, mid == anchor) for mid, role, body, sent_at in rows]
+    return entries, len(previous) > radius + 1, len(following) > radius
 
 
-def document(title, content):
-    # A chat title is a literal label, even if it contains Markdown punctuation.
-    title = " ".join(title.split())
-    title = "".join("\\" + char if char in string.punctuation else char for char in title)
+def escape_markdown(text):
+    return "".join("\\" + char if char in string.punctuation else char for char in text)
+
+
+def highlighted_excerpt(body, query, limit=280):
+    if not query:
+        return ""
+    text = " ".join(body.split())
+    folded = text.casefold().replace("ё", "е")
+    terms = [query] if query in folded else sorted(set(query.split()), key=lambda term: (-len(term), term))
+    hits = re.finditer("|".join(map(re.escape, terms)), folded)
+    first_hit = next(hits, None)
+    if first_hit is None:
+        return ""
+    # Case folding can expand a letter, such as ß, so map back to the original text.
+    offsets = range(len(text)) if len(folded) == len(text) else [
+        index for index, char in enumerate(text) for _ in char.casefold()
+    ]
+    first = offsets[first_hit.start()]
+    start = max(0, first - 65) if limit and len(text) > limit else 0
+    end = min(len(text), max(start + limit, offsets[first_hit.end() - 1] + 1)) if limit else len(text)
+    parts = ["…" if start else ""]
+    cursor = start
+    for hit in chain((first_hit,), hits):
+        left, right = offsets[hit.start()], offsets[hit.end() - 1] + 1
+        if left >= end:
+            break
+        if right > end or left < cursor:
+            continue
+        parts.extend((escape_markdown(text[cursor:left]), f"**{escape_markdown(text[left:right])}**"))
+        cursor = right
+    parts.append(escape_markdown(text[cursor:end]))
+    if end < len(text):
+        parts.append("…")
+    return "".join(parts)
+
+
+def document(title, content, query=""):
+    title = highlighted_excerpt(title, query, limit=None) or escape_markdown(" ".join(title.split()))
     return f"# {title}\n\n{content}\n"
+
+
+def calendar_day(day):
+    return f"{day.day} {MONTHS_RU[day.month - 1]}"
+
+
+def message_time(sent_at_ms):
+    timestamp = datetime.fromtimestamp(sent_at_ms / 1000)
+    day = calendar_day(timestamp)
+    if timestamp.year != datetime.now().year:
+        day += f" {timestamp.year}"
+    return f"{day}, {timestamp:%H:%M}"
 
 
 def message_markdown(body):
@@ -45,15 +103,23 @@ def message_markdown(body):
     return body + "\n" + fence if fence else body
 
 
-def dialogue(entries):
-    parts = []
-    for role, body, focus in entries:
-        label = "Вы" if role == "user" else "Ассистент"
-        if focus:
-            label += " · Совпадение"
-        if not focus and len(body) > 3500:
-            body = body[:3500] + "…"
+def dialogue(entries, query, earlier, later):
+    query = query.strip()
+    parts = ["…"] if earlier else []
+    context_limit = 450 if query and any(focus for _, _, _, focus in entries) else 3500
+    for role, body, sent_at_ms, focus in entries:
+        label = {"user": "Вы", "assistant": "Ассистент"}.get(role, "Реплика")
+        if sent_at_ms:
+            label += f" · {message_time(sent_at_ms)}"
+        excerpt = highlighted_excerpt(body, query) if focus else ""
+        if excerpt:
+            parts.append(f"**{label} · ⬅️**\n\n{excerpt}")
+            continue
+        if len(body) > context_limit:
+            body = body[:context_limit] + "…"
         parts.append(f"**{label}**\n\n{message_markdown(body)}")
+    if later:
+        parts.append("…")
     return "\n\n".join(parts) or "Текст сообщений недоступен."
 
 
@@ -100,6 +166,13 @@ def publish(items, started):
             item.pop("_preview", None)
 
 
+def preview_filename(title, digest):
+    # Keep the filename readable, unique and safe as a single path component.
+    title = re.sub(r"[/:\x00-\x1f\x7f]", " ", title)
+    title = " ".join(title.split()).encode()[:180].decode(errors="ignore").strip(" .")
+    return f"{title or 'Чат'} · {digest[:12]}.md"
+
+
 def write_quicklook(items, started):
     root = preview_dir()
     root.mkdir(mode=0o700, exist_ok=True)
@@ -113,9 +186,9 @@ def write_quicklook(items, started):
         for item in items:
             if last and int(last) > started:
                 continue
-            text = document(item["title"], item["_preview"])
+            text = item["_preview"]
             digest = hashlib.sha256((item["uid"] + "\0" + text).encode()).hexdigest()
-            path = root / (digest + ".md")
+            path = root / preview_filename(item["title"], digest)
             if not path.exists():
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, prefix=".write-", delete=False) as f:
                     f.write(text)

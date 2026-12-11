@@ -5,8 +5,11 @@ import os
 import re
 import select
 import shutil
+import socket
+import ssl
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
 from html import unescape
@@ -24,7 +27,9 @@ PROJECT_CACHE_TTL = 300
 
 
 class CloudUnavailable(Exception):
-    pass
+    def __init__(self, detail, *, title="Облачный поиск недоступен"):
+        super().__init__(detail)
+        self.title = title
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -39,31 +44,113 @@ class Session:
     cache_scope: str
 
 
+def routing_probe(family):
+    # Without credentials this endpoint normally answers 401. Only collect the HTTP status.
+    try:
+        result = subprocess.run(
+            ["/usr/bin/curl", "-q", family, "--silent", "--max-time", "1.5", "--output", os.devnull,
+             "--write-out", "%{http_code}", ORIGIN + "/backend-api/wham/accounts/check"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2,
+        )
+        if result.returncode == 0:
+            return result.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def routing_error():
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ipv4, ipv6 = pool.map(routing_probe, ("-4", "-6"))
+    for family, status, other in (("IPv6", ipv6, ipv4), ("IPv4", ipv4, ipv6)):
+        if status == b"403" and other == b"401":
+            return CloudUnavailable(
+                f"Проверьте маршрут {family} в настройках сети или VPN, затем повторите поиск.",
+                title=f"ChatGPT отклонил подключение по {family} (HTTP 403)",
+            )
+    detail = ("chatgpt.com вернул HTTP 403 по IPv4 и IPv6. Проверьте подключение и VPN."
+              if ipv4 == ipv6 == b"403" else "Сбой account/read (RPC -32603). Проверьте доступ к chatgpt.com.")
+    return CloudUnavailable(detail, title="Codex CLI не определил сервер рабочего пространства")
+
+
+def http_error(code, retry_after=""):
+    if code == 401:
+        return CloudUnavailable("Выполните codex login и повторите поиск.",
+                                title="ChatGPT отклонил авторизацию (HTTP 401)")
+    if code == 403:
+        return CloudUnavailable("Проверьте доступ к ChatGPT в текущей сети и рабочем пространстве.",
+                                title="ChatGPT отказал в доступе (HTTP 403)")
+    if code == 429:
+        retry = "Повторите поиск чуть позже."
+        if re.fullmatch(r"[0-9]{1,6}", retry_after):
+            retry = f"Повторите поиск через {retry_after} с."
+        return CloudUnavailable(retry, title="Слишком много запросов к ChatGPT (HTTP 429)")
+    if 500 <= code < 600:
+        return CloudUnavailable("Повторите поиск чуть позже.",
+                                title=f"Сервис ChatGPT временно недоступен (HTTP {code})")
+    return CloudUnavailable(f"Сервер ChatGPT вернул HTTP {code}.")
+
+
+def cli_error(method, error):
+    code = error.get("code")
+    message = error.get("message")
+    if method == "account/read":
+        if code == -32603 and message == "workspace routing discovery failed":
+            return routing_error()
+        if message == "workspace routing discovery unauthorized (401)":
+            return http_error(401)
+        if message == "selected workspace missing from routing discovery":
+            return CloudUnavailable("Проверьте выбранное рабочее пространство в Codex.",
+                                    title="ChatGPT не нашёл выбранное рабочее пространство")
+        if message == "workspace routing discovery timed out":
+            return CloudUnavailable("Проверьте подключение и повторите поиск.",
+                                    title="Истекло время ожидания рабочего пространства ChatGPT")
+    if code == -32601:
+        return CloudUnavailable(f"Обновите Codex CLI. Команда {method} недоступна (RPC -32601).",
+                                title="Версия Codex CLI не поддерживает команду поиска")
+    # RPC messages and data can contain credentials. Only expose our method name and a numeric code.
+    rpc = f" (RPC {code})" if type(code) is int else ""
+    return CloudUnavailable(f"Codex CLI вернул ошибку при вызове {method}{rpc}.")
+
+
 def chatgpt_session():
     candidates = [Path.home() / ".local/bin/codex", BUNDLED_CLI, shutil.which("codex")]
     cli = next((str(path) for path in candidates if path and os.access(path, os.X_OK)), None)
     if not cli:
         raise CloudUnavailable("Установите Codex CLI и войдите в ChatGPT.")
 
-    process = subprocess.Popen([cli, "app-server", "--stdio"], stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    try:
+        process = subprocess.Popen([cli, "app-server", "--stdio"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    except OSError:
+        raise CloudUnavailable("Не удалось запустить Codex CLI. Проверьте установку командой codex --version.") from None
     deadline = monotonic() + 6
 
     def send(message):
-        process.stdin.write(json.dumps(dict(message, jsonrpc="2.0")).encode() + b"\n")
+        try:
+            process.stdin.write(json.dumps(dict(message, jsonrpc="2.0")).encode() + b"\n")
+        except BrokenPipeError:
+            raise CloudUnavailable(f"Codex CLI закрыл соединение при вызове {message['method']}.") from None
 
     def request(number, method, params):
         send({"id": number, "method": method, "params": params})
         while select.select([process.stdout], [], [], max(0, deadline - monotonic()))[0]:
             line = process.stdout.readline()
             if not line:
-                break
-            reply = json.loads(line)
+                raise CloudUnavailable(f"Codex CLI завершился до ответа на {method}.")
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                raise CloudUnavailable(f"Codex CLI вернул некорректный JSON при вызове {method}.") from None
+            if not isinstance(reply, dict):
+                raise CloudUnavailable(f"Неверный формат ответа Codex CLI на {method}.")
             if reply.get("id") == number:
-                if "error" in reply:
-                    raise CloudUnavailable("Codex CLI отклонил запрос к текущей сессии.")
+                if isinstance(reply.get("error"), dict):
+                    raise cli_error(method, reply["error"])
+                if not isinstance(reply.get("result"), dict):
+                    raise CloudUnavailable(f"Неверный формат ответа Codex CLI на {method}.")
                 return reply["result"]
-        raise CloudUnavailable("Codex CLI не ответил вовремя.")
+        raise CloudUnavailable(f"Истекло время ожидания ответа Codex CLI на {method}.")
 
     try:
         request(1, "initialize", {"clientInfo": {"name": "alfred_chat_search", "version": "1.1"},
@@ -71,6 +158,9 @@ def chatgpt_session():
         send({"method": "initialized"})
         account = request(2, "account/read", {})
         profile = account.get("account") or {}
+        if profile.get("type") == "apiKey":
+            raise CloudUnavailable("Выполните codex login и выберите вход через ChatGPT.",
+                                   title="Codex CLI использует API-ключ")
         if profile.get("type") != "chatgpt":
             raise CloudUnavailable("Войдите в ChatGPT с помощью codex login.")
         route = account.get("workspaceRouting") or {}
@@ -104,14 +194,23 @@ def request_json(path, session=None):
                                 "ChatGPT-Account-ID": session.account_id, "User-Agent": "Alfred-Chat-Search/1.1"})
     try:
         with build_opener(NoRedirect()).open(req, timeout=6) as response:
-            return json.load(response)
+            try:
+                return json.load(response)
+            except ValueError:
+                raise CloudUnavailable("ChatGPT вернул некорректный JSON в ответ на запрос.") from None
     except HTTPError as error:
         with closing(error):
-            hints = {401: "Codex запросил повторный вход в ChatGPT.", 403: "Сервер отказал в доступе.",
-                     429: "Слишком много запросов. Повторите поиск чуть позже."}
-            raise CloudUnavailable(hints.get(error.code, f"Сервер вернул HTTP {error.code}.")) from None
-    except (URLError, TimeoutError, OSError):
-        raise CloudUnavailable("Проверьте подключение и повторите запрос.") from None
+            raise http_error(error.code, error.headers.get("Retry-After", "")) from None
+    except OSError as error:
+        reason = error.reason if isinstance(error, URLError) else error
+        if isinstance(reason, socket.gaierror):
+            raise CloudUnavailable("DNS не смог определить адрес сервера. Проверьте подключение.",
+                                   title="Не удалось найти chatgpt.com") from None
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise CloudUnavailable("Не удалось проверить сертификат chatgpt.com. Проверьте настройки сети и прокси.") from None
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            raise CloudUnavailable("ChatGPT не ответил вовремя. Повторите поиск.") from None
+        raise CloudUnavailable("Не удалось подключиться к chatgpt.com. Проверьте подключение и VPN.") from None
 
 
 def project_catalog(cache_dir, session):

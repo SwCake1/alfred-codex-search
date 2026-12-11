@@ -22,7 +22,6 @@ CACHE = Path(os.environ.get("alfred_workflow_cache", DEFAULT_CACHE))
 CACHE_FILENAME = "chat-search-v1.sqlite"
 CHAT_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
 CHAT_LIMIT = 20
-MONTHS_RU = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
 RELATIVE_DATES = ("Сегодня", "Вчера", "Позавчера")
 PROJECT_FILTER = re.compile(r'(?<!\S)(?:p|project):(?:"([^"]*)(?:"|$)|([^"\s]*))(?=\s|$)', re.I)
 SOURCE_FILTER = re.compile(r'(?<!\S)([lcс]):', re.I)
@@ -49,7 +48,8 @@ CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY,
     chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
     body TEXT NOT NULL,
-    search_body TEXT NOT NULL
+    search_body TEXT NOT NULL,
+    sent_at_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat_id);
 """
@@ -277,15 +277,17 @@ def log_messages(path):
                 parts = item.get("content", [])
                 text = user_message_text(parts) if role == "user" else text_parts(parts)
                 if text is not None and (role == "user" or is_message(text)):
-                    last_message_ms = max(last_message_ms, log_timestamp_ms(entry))
+                    sent_at_ms = log_timestamp_ms(entry)
+                    last_message_ms = max(last_message_ms, sent_at_ms)
                     if text:
-                        messages.append((role, text))
+                        messages.append((role, text, sent_at_ms))
             elif entry.get("type") == "event_msg" and item.get("type") in ("user_message", "agent_message"):
                 text = item.get("message", "")
                 if is_message(text):
                     role = "user" if item["type"] == "user_message" else "assistant"
-                    event_messages.append((role, text))
-                    last_message_ms = max(last_message_ms, log_timestamp_ms(entry))
+                    sent_at_ms = log_timestamp_ms(entry)
+                    event_messages.append((role, text, sent_at_ms))
+                    last_message_ms = max(last_message_ms, sent_at_ms)
     except FileNotFoundError:
         return [], 0
     return messages or event_messages, last_message_ms
@@ -315,7 +317,10 @@ def migrate_cache(cache):
         columns = {row[1] for row in cache.execute("PRAGMA table_info(messages)")}
         if "role" not in columns:
             cache.execute("ALTER TABLE messages ADD COLUMN role TEXT")
-            cache.execute("UPDATE chats SET revision = 'reindex-with-roles'")
+        if "sent_at_ms" not in columns:
+            cache.execute("ALTER TABLE messages ADD COLUMN sent_at_ms INTEGER NOT NULL DEFAULT 0")
+        if not {"role", "sent_at_ms"} <= columns:
+            cache.execute("UPDATE chats SET revision = 'reindex-preview-messages'")
 
 
 def refresh(cache):
@@ -362,7 +367,7 @@ def refresh(cache):
             if old is not None and old[-1] == revision:
                 continue
             projected_entries = list(projected_messages(history, chat_id)) if ordinal is not None else []
-            messages = [(role, body) for role, body, _ in projected_entries if body]
+            messages = [entry for entry in projected_entries if entry[1]]
             last_message_ms = max((date for _, _, date in projected_entries), default=0)
             if not messages or not last_message_ms:
                 rollout_messages, rollout_date = log_messages(chat.log)
@@ -371,8 +376,8 @@ def refresh(cache):
             cache.execute("UPDATE chats SET last_message_ms = ? WHERE id = ?", (last_message_ms, chat_id))
             cache.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
             cache.executemany(
-                "INSERT INTO messages(chat_id, body, search_body, role) VALUES (?, ?, ?, ?)",
-                ((chat_id, body, normalize(body), role) for role, body in messages),
+                "INSERT INTO messages(chat_id, body, search_body, role, sent_at_ms) VALUES (?, ?, ?, ?, ?)",
+                ((chat_id, body, normalize(body), role, date) for role, body, date in messages),
             )
 
 
@@ -455,7 +460,7 @@ def subtitle_date(date_ms):
         return ""
     day = datetime.fromtimestamp(date_ms / 1000).date()
     today = datetime.now().date()
-    label = f"{day.day} {MONTHS_RU[day.month - 1]}"
+    label = previews.calendar_day(day)
     if day.year != today.year:
         return f"{label} {day.year}"
     age = (today - day).days
@@ -478,13 +483,16 @@ def ranked_item(chat_id, title, date_ms, archived, body, rank, query, source, pr
     url = f"codex://threads/{chat_id}" if local else f"{cloud.ORIGIN}/c/{chat_id}"
     if local:
         label = LOCAL_LABELS.get(origin, "Codex на Mac")
+        cmd = {"valid": False, "subtitle": "Чат хранится на Mac. Нажмите Enter, чтобы открыть его в ChatGPT."}
     else:
         label = "Work в облаке" if origin in ("tpp", "flora") else "ChatGPT в облаке"
+        cmd = {"subtitle": "Открыть в браузере", "variables": {"cx_open_in_browser": "1"}}
     result = {
         "uid": url,
         "title": title or f"Чат {source}",
         "subtitle": " · ".join(part for part in (label, project, date, "Архив" if archived else "", summary) if part),
         "arg": url,
+        "mods": {"cmd": cmd},
         "icon": {"path": "local.png" if local else "cloud.png"},
     }
     return (rank, -date_ms), result
@@ -495,8 +503,9 @@ def indexed_matches(cache, query, project):
     for chat_id, title, date_ms, archived, folder, originator, body, rank, anchor in find_chats(cache, query, project):
         key, item = ranked_item(chat_id, title, date_ms, archived, body, rank, query,
                                 "Codex", project=folder, origin=originator)
-        entries = previews.local_context(cache, chat_id, anchor, radius=1)
-        item["_preview"] = previews.dialogue(entries)
+        entries, earlier, later = previews.local_context(cache, chat_id, anchor, radius=1)
+        dialogue = previews.dialogue(entries, query, earlier, later)
+        item["_preview"] = previews.document(item["title"], dialogue, query if rank < 3 else "")
         matches.append((key, item))
     return matches
 
@@ -558,13 +567,18 @@ def cloud_matches(query, normalized, project):
                                 "ChatGPT", project=folder, origin=origin)
         if snippet:
             heading = "Фрагмент из облачного поиска" if normalized else "Фрагмент чата"
-            item["_preview"] = f"**{heading}**\n\n" + previews.message_markdown(snippet)
+            fragment = previews.message_markdown(snippet)
+            focus = previews.highlighted_excerpt(snippet, normalized)
+            if focus:
+                fragment = f"> {focus}\n\n{fragment}"
+            content = f"**{heading}**\n\n{fragment}"
         elif normalized and rank < 3:
-            item["_preview"] = "Совпадение в названии чата"
+            content = "Совпадение в названии чата"
         elif normalized:
-            item["_preview"] = "Совпадение по данным ChatGPT"
+            content = "Совпадение по данным ChatGPT"
         else:
-            item["_preview"] = "Фрагмент чата недоступен."
+            content = "Фрагмент чата недоступен."
+        item["_preview"] = previews.document(item["title"], content, normalized if rank < 3 else "")
         matches.append((key, item))
     return matches, []
 
@@ -637,7 +651,7 @@ def results(query, staged):
             matches.extend(remote_matches)
             problems.extend(remote_problems)
         except cloud.CloudUnavailable as error:
-            status_notices.insert(0, notice("Облачный поиск недоступен", str(error)))
+            status_notices.insert(0, {**notice(error.title, str(error)), "icon": {"path": "cloud.png"}})
         except (OSError, ValueError, KeyError, TypeError):
             status_notices.insert(0, notice("Облачный поиск недоступен", "Не удалось прочитать ответ сервера или Codex CLI."))
     matches.sort(key=itemgetter(0))

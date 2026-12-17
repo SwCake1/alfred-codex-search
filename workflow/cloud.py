@@ -299,5 +299,5 @@ def conversation_rows(data, id_field):
         if isinstance(updated, (int, float)) and math.isfinite(updated) and 0 < updated < 253402300799:
             updated_ms = int(updated * 1000)
         items.append((chat_id, row.get("title") or "", updated_ms, bool(row.get("is_archived")),
-                      unescape(snippet), row.get("conversation_origin")))
+                      unescape(snippet)))
     return items

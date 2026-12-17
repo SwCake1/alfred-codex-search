@@ -55,7 +55,7 @@ def subtitle_date(date_ms):
     return label
 
 
-def ranked_item(chat_id, title, date_ms, archived, body, rank, query, *, source, content, project, origin):
+def ranked_item(chat_id, title, date_ms, archived, body, rank, query, *, source, content, project, originator=""):
     date = subtitle_date(date_ms)
     local = source == "Codex"
     if date and not local:
@@ -68,10 +68,10 @@ def ranked_item(chat_id, title, date_ms, archived, body, rank, query, *, source,
         summary = excerpt(body, query) if body else "Совпадение по данным ChatGPT"
     url = f"codex://threads/{chat_id}" if local else f"{cloud.ORIGIN}/c/{chat_id}"
     if local:
-        label = LOCAL_LABELS.get(origin, "Codex на Mac")
-        cmd = {"valid": False, "subtitle": "Чат хранится на Mac. Нажмите Enter, чтобы открыть его в ChatGPT."}
+        label = LOCAL_LABELS.get(originator, "Codex на Mac")
+        cmd = {"valid": False, "subtitle": "Чат из локальной истории. Нажмите Enter, чтобы открыть его в ChatGPT."}
     else:
-        label = "Work в облаке" if origin in ("tpp", "flora") else "ChatGPT в облаке"
+        label = source
         cmd = {"subtitle": "Открыть в браузере", "variables": {"cx_open_in_browser": "1"}}
     title = title or f"Чат {source}"
     result = {
@@ -92,7 +92,7 @@ def indexed_matches(cache, query, project):
         chat_id, title, date_ms, archived, folder, originator, body, rank = row
         content = previews.dialogue(entries, query, earlier, later)
         matches.append(ranked_item(chat_id, title, date_ms, archived, body, rank, query,
-                                   source="Codex", content=content, project=folder, origin=originator))
+                                   source="Codex", content=content, project=folder, originator=originator))
     return matches
 
 
@@ -133,16 +133,16 @@ def cloud_matches(query, normalized, project):
             rows = cloud.recent_in_project(project_id, CHAT_LIMIT, session)
 
     matches = []
-    for chat_id, title, updated_ms, archived, snippet, origin in rows:
+    for chat_id, title, updated_ms, archived, snippet in rows:
         rank = cloud_rank(title, snippet, normalized) if normalized else 0
         content = previews.cloud_fragment(snippet, normalized, rank)
         matches.append(ranked_item(chat_id, title, updated_ms, archived, snippet, rank, normalized,
-                                   source="ChatGPT", content=content, project=folder, origin=origin))
+                                   source="ChatGPT", content=content, project=folder))
     return matches, []
 
 
 def local_history_notice():
-    title = "Локальные чаты Codex недоступны"
+    title = "Локальная история Codex недоступна"
     retry = "Повторите поиск чуть позже."
     try:
         status = subprocess.run(
@@ -170,9 +170,9 @@ def results(query, staged):
     if project == "":
         hint = notice("Укажите проект после p:", "Например, p:website")
     elif local_only and cloud_only:
-        hint = notice("Выберите один источник", "l: — локальные чаты, c: — облачные")
+        hint = notice("Выберите один источник", "l: — локальная история, c: — история ChatGPT")
     elif cloud_only and not (query or project):
-        hint = notice("Введите запрос для облачного поиска", "Например, c:навигация")
+        hint = notice("Введите запрос для поиска в ChatGPT", "Например, c:навигация")
     if hint is not None:
         return {"items": [hint], "skipknowledge": True, "variables": {"cx_pending_query": ""}}
     normalized = normalize(query)
@@ -196,7 +196,7 @@ def results(query, staged):
     search_cloud = not local_only and bool(query or project)
     pending = search_cloud and staged and os.environ.get("cx_pending_query") != pending_query
     if pending:
-        status_notices.insert(0, {"title": "Ищу в облачных чатах…", "valid": False, "icon": {"path": "icon.png"}})
+        status_notices.insert(0, {"title": "Ищу в истории ChatGPT…", "valid": False, "icon": {"path": "icon.png"}})
     elif search_cloud:
         try:
             remote_matches, remote_problems = cloud_matches(query, normalized, project)

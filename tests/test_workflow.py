@@ -40,11 +40,11 @@ class WorkflowTest(unittest.TestCase):
                                       env=self.env)
         return json.loads(raw)
 
-    def chat(self, number, title, project, messages):
+    def chat(self, number, title, project, messages, originator="codex-tui"):
         chat_id = f"00000000-0000-0000-0000-{number:012d}"
         with (self.codex / "session_index.jsonl").open("a") as index:
             print(json.dumps({"id": chat_id, "thread_name": title}), file=index)
-        records = [{"type": "session_meta", "payload": {"cwd": f"/work/{project}", "originator": "codex-tui"}}]
+        records = [{"type": "session_meta", "payload": {"cwd": f"/work/{project}", "originator": originator}}]
         for minute, (role, text) in enumerate(messages):
             records.append({"type": "response_item", "timestamp": f"2024-03-12T10:{minute:02d}:00Z",
                             "payload": {"type": "message", "role": role,
@@ -111,10 +111,36 @@ class WorkflowTest(unittest.TestCase):
         pending = self.run_workflow("--alfred", "запрос")
         self.assertEqual(pending["variables"], {"cx_pending_query": "запрос"})
         self.assertEqual(pending["rerun"], 0.35)
-        self.assertEqual([i["title"] for i in pending["items"]], ["Ищу в облачных чатах…", "Запрос"])
+        self.assertEqual([i["title"] for i in pending["items"]], ["Ищу в истории ChatGPT…", "Запрос"])
         for query, title in [("p:", "Укажите проект после p:"), ("l: с:а", "Выберите один источник"),
-                             ("с:", "Введите запрос для облачного поиска")]:
+                             ("с:", "Введите запрос для поиска в ChatGPT")]:
             self.assertEqual(self.run_workflow("--alfred", query)["items"][0]["title"], title)
+
+    def test_local_history_keeps_client_labels_and_native_links(self):
+        clients = {"codex_work_desktop": "Work на Mac", "Codex Desktop": "Codex на Mac",
+                   "codex-tui": "Codex CLI", "codex_exec": "Codex Exec", "codex_vscode": "Codex в VS Code"}
+        ids = {name: self.chat(n, name, "App", [], originator=name) for n, name in enumerate(clients, 1)}
+        items = self.run_workflow("--alfred", "l:")["items"]
+        self.assertEqual({i["title"] for i in items}, set(clients))
+        for item in items:
+            name = item["title"]
+            self.assertEqual(item["subtitle"], clients[name] + " · App")
+            self.assertEqual(item["arg"], "codex://threads/" + ids[name])
+            self.assertEqual(item["icon"]["path"], "local.png")
+            self.assertFalse(item["mods"]["cmd"]["valid"])
+
+    def test_chatgpt_label_is_independent_of_conversation_origin(self):
+        rows = [{"conversation_id": f"00000000-0000-0000-0000-{n:012d}", "title": "План", **fields}
+                for n, fields in enumerate([{"conversation_origin": "tpp"}, {"conversation_origin": "flora"},
+                                            {"conversation_origin": "unknown"}, {}], 1)]
+        with patch.object(cloud, "request_json", return_value={"items": rows}):
+            matches, problems = search.cloud_matches("План", "план", None)
+        self.assertFalse(problems)
+        self.assertEqual(len(matches), len(rows))
+        for _, item in matches:
+            self.assertEqual(item["subtitle"], "ChatGPT · По названию")
+            self.assertEqual(item["icon"]["path"], "icon.png")
+            self.assertTrue(item["arg"].startswith("https://chatgpt.com/c/"))
 
     def test_cloud_project_ranking_and_browser_action(self):
         session = cloud.Session("test", "account", "scope")
@@ -130,7 +156,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("gizmo_id=g-p-1", request.call_args.args[0])
             self.assertEqual(result["arg"], f"https://chatgpt.com/c/{chat_id}")
             self.assertEqual(result["mods"]["cmd"]["variables"], {"cx_open_in_browser": "1"})
-            self.assertIn("Work в облаке · App", result["subtitle"])
+            self.assertTrue(result["subtitle"].startswith("ChatGPT · App · "))
             self.assertIn("> **ёлка**", Path(result["quicklookurl"]).read_text())
             ambiguous = search.results("c: p:ap", staged=False)["items"]
             self.assertEqual(ambiguous[0]["title"], "Уточните имя проекта ChatGPT")
@@ -138,7 +164,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_completed_rerun_merges_ranks_and_keeps_local_results_on_cloud_error(self):
         self.chat(1, "Заметка", "App", [("user", "вот ёлка")])
-        remote = ("00000000-0000-0000-0000-000000000002", "Ёлка", 0, False, "", "")
+        remote = ("00000000-0000-0000-0000-000000000002", "Ёлка", 0, False, "")
         with patch.object(codex_history, "CODEX_HOME", self.codex), patch.object(search, "CACHE", self.cache), \
                 patch.object(previews, "preview_dir", return_value=self.preview_dir), \
                 patch.dict(os.environ, {"cx_pending_query": "ёлка"}), \
